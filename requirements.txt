@@ -1,0 +1,3 @@
+# Runtime: numpy only (plus the ffmpeg and ffprobe programs on PATH).
+numpy>=1.22
+# Optional: lxml is used only by the tests / --dtd check when xmllint is not installed.

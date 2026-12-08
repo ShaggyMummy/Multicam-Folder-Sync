@@ -1,3 +1,175 @@
-# New repo
+# multicam-folder-sync
 
-This repo was created by a Cursor cloud agent.
+Sync folders of camera clips by audio and write a timeline file that DaVinci Resolve 18.6 can turn into a multicam clip.
+
+**Problem it solves:** Resolve 18.6 (the last version that runs on a 2013 Mac Pro, macOS 12.7.6) has no scripting call for
+waveform sync or for creating multicam clips (`AutoSyncAudio` arrived in 19.1, `CreateMulticamClip` in 21.1). This tool does the
+sync itself and writes an FCPXML 1.8 timeline; Resolve's own *Convert Compound Clips (Timelines) to Multicam Clips* does the rest.
+Built for live-production shoots: 6 or 9 cameras, each recording one or many files (Zoom Q2n-4K, Canon HF R800, Panasonic GH4,
+Blackmagic ATEM ISO). Your media is only read.
+
+Status: **0.2.0**. 0.2 reworks the matching after the first real dry run (Union Jaxx, 53 clips) disagreed with itself: see "What changed in 0.2". Tested on synthetic media on Linux; not yet tried against Resolve or on the real files. See "Unverified".
+
+## Setup
+
+Needs Python 3.10+, numpy, and `ffmpeg` + `ffprobe` on PATH.
+
+macOS (2013 Mac Pro, Monterey 12.7.6):
+1. Python 3.10 from python.org (macOS installer). `python3 --version` should say 3.10 or newer.
+2. `python3 -m pip install numpy` (or `pip install -r requirements.txt`).
+3. ffmpeg: either `brew install ffmpeg`, or (faster on Monterey, where Homebrew may build from source) download the static
+   `ffmpeg` and `ffprobe` zips from https://evermeet.cx/ffmpeg/ (Intel builds), copy both to `/usr/local/bin`, and allow them the
+   first time (right-click > Open).
+Linux: `sudo apt install ffmpeg python3-numpy` (or your distro's equivalent). No other dependencies; nothing to build.
+
+Missing ffmpeg/ffprobe gives an error with install hints; bad folders give a plain message (see below).
+
+## Folder naming rule
+
+Point the tool at a **parent folder** of numbered angle folders:
+
+```
+gig/
+  1 Q2n Left/   2 Q2n Drums/   3 Q2n Right/
+  4 Canon Left/ 5 Canon Center/ 6 Canon Right/
+```
+
+- The **leading number** is the angle number: reading order across the multicam viewer, 1 top-left, 2 top-middle, 3 top-right,
+  4-6 middle row, 7-9 bottom row.
+- **Grid:** Resolve picks the viewer grid itself from the angle count: 3x3 for up to 9 angles, 4x4 for 10 to 16. The tool does not
+  draw a grid in the file; `--dry-run` and the summary print the layout it expects, so you can check it. More than 16 angles
+  prints a warning (Resolve's viewer limit).
+- Duplicate numbers are an **error** (`1 Left` and `01 Left`). Folders without a leading number are ignored with a warning.
+- If numbers are not 1..N (say you use 1-3 and 5-7), Resolve numbers angles by position, so folder 5 becomes angle 4. The tool
+  warns; rename folders if you need exact grid cells.
+- Clips in a folder (`.mp4 .mov .mts .m2ts .mxf .mkv .avi .mpg .m4v`) are sorted naturally by name (`C2` before `C10`). Hidden
+  files (`._*`) are skipped.
+
+## Usage
+
+```
+python3 multicam_sync.py /path/to/gig --ref 5 -o gig.fcpxml
+python3 multicam_sync.py /path/to/gig --ref 5 --dry-run        # print the map, grid and sync results, write nothing
+```
+
+`--ref N` (required) is the folder number of the reference angle, e.g. the center cam. Output next to `-o`:
+
+| file | what |
+|---|---|
+| `gig.fcpxml` | the timeline: one video track per angle, audio kept on each clip |
+| `gig_sync_report.csv` | per clip: angle, status, position, timeline offset (s and frames), confidence (PSR), probes ok, drift, method, notes |
+| `gig_sync_report.txt` | the same as a readable summary, with the angle map and grid |
+| `gig_multicam_experimental.fcpxml` | only with `--experimental-multicam`; see below |
+
+Options (all optional): `--fps 29.97` force the timeline rate (default: from the reference clip; 23.976/24/25/29.97/30/50/59.94/60
+supported); `--overrides FILE` manual positions; `--ref-placement auto|timecode|creation|sequential`; `--min-psr 8`; `--low-conf-psr 12`; `--probe-spacing 300`; `--no-order-check`; `--debug-probes`;
+`--probe-seconds 30`; `--min-overlap 3`; `--rate 4000`; `--reverse-lanes`; `--dtd FCPXMLv1_8.dtd` (validate the output, using
+xmllint or lxml); `--cache-dir`/`--no-cache`; `--jobs N`.
+
+## Resolve 18.6 steps (exact)
+
+1. **File > Import > Timeline...**, choose `gig.fcpxml` (leave "Automatically import source clips into media pool" on).
+2. In the Media Pool, right-click the imported timeline > **Duplicate Timeline**.
+3. Right-click the **duplicate** > **Convert Compound Clips (Timelines) to Multicam Clips**. This cannot be undone, which is why you duplicate first.
+4. Check the angles (see Unverified), then edit with the multicam clip.
+
+Studio only, **not built yet**: with Studio's external scripting API a later version could push the clips and timeline straight
+into the open project instead of importing a file. It still could not sync or create multicam clips by itself in 18.6.
+
+## How sync and placement work
+
+1. **Probe** every clip with `ffprobe`: frame rate (snapped to 23.976 / 24 / 25 / 29.97 / 30 / 50 / 59.94 / 60), size, duration,
+   audio, timecode, creation_time.
+2. **Extract audio**: `ffmpeg` decodes the first audio track straight to **mono, 4 kHz, 16-bit** (about 29 MB per hour). Full-rate
+   audio is never loaded into Python. Extracted audio is cached in `~/.cache/multicam-folder-sync` (use `--no-cache` to avoid it).
+3. **Lay out the reference angle** (`--ref`): if every reference clip has a container **timecode**, positions come from it; else
+   from **creation_time** (only if clips do not overlap); else the clips are placed **back-to-back using the length of their
+   AUDIO** (not the container duration). Consecutive file numbers (00034, 00035, ...) are detected as **spanned recording** (e.g.
+   GH2 AVCHD splitting at 4 GB) and treated as one continuous signal; the report says so. Reference clips are only moved by audio
+   when the evidence is strong and consistent (see step 6); the move (bridging delta) is printed.
+4. **Slices ("probes")**: a clip up to 37 s is matched whole; a longer one gets 30 s slices (`--probe-seconds`) at the start, middle
+   and end (5 if over 40 min), plus a verification slice about every 5 min (`--probe-spacing`) in a later pass. Each slice is
+   matched against **every** reference clip with block-wise **GCC-PHAT cross-correlation** (numpy FFT, overlap-save, 100 Hz to
+   0.45x rate; three peaks kept per reference clip, not just the best), so 3 h clips cost little memory.
+5. **Consensus in global timeline coordinates**: every peak of every slice is converted to "this clip would start at X seconds on
+   the timeline" (reference position + local offset), so a clip that spans two or three reference files is judged against all of
+   them as one signal. Votes are clustered (tolerance 1 s + 300 ppm of the clip length, to allow camera clock drift); the cluster with the
+   most independent supporting slices wins (ties: summed PSR), position = weighted median. Spurious peaks (repeated music, loops, noise) are
+   outvoted instead of vetoing the clip. Overlapping slices do not count as independent. Slices that agree are shown as probes ok
+   `k/n`, the rest as outliers in the debug log.
+6. **Per-camera order**: clips of one camera must be in file-name order and must not overlap. A dynamic-programming chain picks the
+   best-supported consistent set; a clip that conflicts with its neighbours is searched again **only between the neighbours'
+   positions** (more slices, lower but never-lone threshold). If it still conflicts it is flagged with the reason ("lies before
+   MVI_0316", "overlaps ...", "ambiguous: two positions fit equally"). `--no-order-check` turns this off. Reference refinement
+   from clips matching two reference files (the audio bridge) is only applied if it explains more slices than the unmoved layout.
+7. **Confidence = peak-to-sidelobe ratio (PSR)**: Unrelated audio scores about 5-7; real matches score 15 to 250. Below
+   `--min-psr` (default 8) a clip is **flagged and left out** (never guessed). A clip placed with best PSR under `--low-conf-psr`
+   (default 12) or by a single slice is **placed but marked LOW** in the report: check it in Resolve. Clips with no audio or silent
+   audio are flagged. Drift (slice positions spreading along a long clip) is reported in ms and ppm; the clip is placed at the median.
+8. **Timeline**: the earliest placed clip becomes timeline zero. Each angle is one lane; gaps are real gaps. Remaining overlaps
+   between consecutive clips of one angle are trimmed in the timeline (media untouched) with a note.
+
+`--debug-probes` writes `<output name>_probes.txt` (also in `--dry-run`): for every slice of every clip, which reference clip it matched, the
+implied global position, PSR, and whether it agreed with the chosen position. Send that file when a placement looks wrong.
+
+## What changed in 0.2 (Union Jaxx field report)
+
+Root causes found by reasoning on the report (the real files were not available): (1) one spurious but high-PSR peak, e.g. a
+repeated passage, counted against the consensus and any disagreement over 1 s flagged the clip; (2) each slice was compared to
+one reference clip at a time, so clips spanning several GH2 files could never agree; (3) reference clips were moved on the strength of a single best
+clip/slice pair, and sequential placement used container duration, so "audio bridging" dragged all reference files to 1540 s
+spacing; (4) the 1 s tolerance ignored clock drift on 3 h clips; (5) no per-camera ordering constraint. Fixes are steps 3-6 above.
+
+Clips whose frame rate differs from the timeline's are still placed but warned about (Resolve conforms them). `--fps` overrides
+the timeline rate.
+
+## Overrides (manual positions)
+
+A JSON or CSV file passed with `--overrides`. Keys are `<folder name>/<file name>` (or just the file name). Positions are in
+seconds on the **reference timeline** as printed in the report (`position_s`; the first reference clip is 0). See
+`overrides.example.json` and `.csv`. `{"exclude": true}` leaves a clip out. Overridden clips are not analysed.
+
+```
+{"3 Right/R0002.MP4": 70.0, "4 Canon/MVI_0003.MP4": {"exclude": true}}
+```
+
+## Lane order, and why (UNVERIFIED until tested in Resolve)
+
+Angle 1 (folder 1) is written on the **primary storyline = V1**, angle 2 on lane 1 = V2, and so on up to the highest folder.
+Reasoning: Resolve names video tracks bottom-up, and *Convert Compound Clips (Timelines) to Multicam Clips* is expected to make
+each video track an angle in track order, so V1 becomes Angle 1. If Resolve turns out to order angles top-down instead, run with
+`--reverse-lanes` (angle 1 on the top track). An angle with no placed clips leaves an empty track, which may shift later angles,
+so the tool warns about it.
+
+## Unverified: Joshua to check in Resolve 18.6 Studio
+
+1. The FCPXML imports without errors (it validates against Apple's FCPXML 1.8 DTD, but Resolve is the real test).
+2. **Angle order** after the convert step: folder 1 is Angle 1 (else `--reverse-lanes`).
+3. Several clips on one track of the converted multicam all appear on that angle (not just the first clip).
+4. Audio on each angle survives the conversion; the multicam clip's audio source is what you expect.
+5. Connected lanes with gaps import cleanly (the structure is: angle 1 on the spine with gaps, other angles connected to it).
+6. Container timecode starts (Zoom/Blackmagic files) are handled by Resolve as written in the asset `start`.
+7. Optional: whether `*_multicam_experimental.fcpxml` (a real mc-clip) imports as a multicam clip directly. Experimental; the
+   stacked timeline is the supported route.
+8. Real-world confidence: PSR numbers on real room-mic audio (the test audio is synthetic, so real scores will be lower).
+
+## Tests
+
+```
+python3 -m unittest discover -s tests -v        # ~45 s with the slow test; needs ffmpeg
+MCSYNC_SLOW=1 python3 -m unittest discover -s tests -v   # adds the 70-minute engine test
+```
+
+Synthetic media (shared noise soundtracks, known offsets) covers: multiple clips per angle, a missing segment, an angle starting
+before the reference, a clip with unrelated audio (flagged), a clip with no audio (flagged), timecode and back-to-back reference
+placement, a reference gap bridged by audio, mixed frame rates, spaces and unicode in paths, overrides, folder rules, a missing
+ffmpeg message, and DTD validation (`tests/data/FCPXMLv1_8.dtd`, Apple's file) of both outputs. v0.2 regression tests (tests/test_multicam_sync.py, class UnionJaxxRegression and friends): a spanned reference of 8 back-to-back files
+(with a repeated loop passage), long target clips spanning 2-3 reference files, a single 3 h-class clip longer than the whole reference,
+a camera whose clips must stay in order (non-monotonic match is re-searched/flagged), spurious high-PSR peaks outvoted, low-PSR clips
+placed but marked LOW, clock drift, and the cluster/consensus functions on their own. The slow test correlates a 70 minute
+reference with a 25 minute clip that starts 17 minutes in.
+
+## Files
+
+`multicam_sync.py` (the tool), `tests/`, `QUICKSTART.md`, `overrides.example.*`, `requirements.txt`. Based on the FCPXML writer of
+the ATEM converter in `/workspace/auto-switcher/atem_to_multicam.py`, but standalone (stdlib + numpy only).

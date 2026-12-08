@@ -1,0 +1,7 @@
+Joshua's first real run, 2026-12-08, 2013 Mac Pro, macOS Monterey.
+Command: python3 multicam_sync.py "/Volumes/Projects/12-2026 Union Jaxx/12-7-26/Footage" --ref 5 --dry-run
+53 clips, 9 angles. Reference is angle 5 (GH2 Center, AVCHD 00034-00041.MTS, about 1540 s each, spanned).
+Timeline: 23.976 fps, 11044.5 s. 22 clips flagged "inconsistent" (probe disagreements of 335-11956 s), even though their PSRs were 14-40.
+Flagged clips include every long clip that probably spans reference file boundaries, and both 3 h single Q2n files (folders 02 and 03; disagreements of 11177 s and 11956 s).
+Ordering problem in folder 07 Canon Left: MVI_0316 at 2714.8 s, MVI_0317 at 6133.1 s (PSR 19.2), MVI_0318 at 2860.2 s (PSR 15.1), MVI_0319 at 2919.4 s. The order is non-monotonic, so likely mis-syncs.
+The reference clips were all "audio-bridged" to about 1540 s spacing, so they were probably back-to-back anyway (spanned AVCHD).
