@@ -8,15 +8,15 @@ sync itself and writes an FCPXML 1.8 timeline; Resolve's own *Convert Compound C
 Built for live-production shoots: 6 or 9 cameras, each recording one or many files (Zoom Q2n-4K, Canon HF R800, Panasonic GH4,
 Blackmagic ATEM ISO). Your media is only read.
 
-Status: **0.2.0**. 0.2 reworks the matching after the first real dry run (Union Jaxx, 53 clips) disagreed with itself: see "What changed in 0.2". Tested on synthetic media on Linux; not yet tried against Resolve or on the real files. See "Unverified".
+Status: **0.3.0**. 0.2 reworks the matching after the first real dry run (Union Jaxx, 53 clips) disagreed with itself: see "What changed in 0.2". 0.3 adds a desktop window, an optional multiview render, and the `<library>` wrapper Resolve 18.6 needs to import the FCPXML. The sync math is the 0.2 engine. Tested on synthetic media on Linux; the Resolve import of the library wrapper is in progress on the Mac. See "Unverified".
 
 ## Setup
 
-Needs Python 3.10+, numpy, and `ffmpeg` + `ffprobe` on PATH.
+Needs Python 3.10+, numpy, and `ffmpeg` + `ffprobe` on PATH. The window also needs PySide6 (see requirements.txt: 6.7 or 6.8, both of which run on Monterey 12 with Python 3.10).
 
 macOS (2013 Mac Pro, Monterey 12.7.6):
 1. Python 3.10 from python.org (macOS installer). `python3 --version` should say 3.10 or newer.
-2. `python3 -m pip install numpy` (or `pip install -r requirements.txt`).
+2. `python3 -m pip install -r requirements.txt` (numpy, and PySide6 for the window). The command-line tool only imports numpy.
 3. ffmpeg: either `brew install ffmpeg`, or (faster on Monterey, where Homebrew may build from source) download the static
    `ffmpeg` and `ffprobe` zips from https://evermeet.cx/ffmpeg/ (Intel builds), copy both to `/usr/local/bin`, and allow them the
    first time (right-click > Open).
@@ -52,6 +52,8 @@ python3 multicam_sync.py /path/to/gig --ref 5 -o gig.fcpxml
 python3 multicam_sync.py /path/to/gig --ref 5 --dry-run        # print the map, grid and sync results, write nothing
 ```
 
+The window does the same job. From the repo folder: `python3 gui.py`. On Linux, `packaging/run_linux.sh` makes a virtualenv and starts it. See "Desktop window" below.
+
 `--ref N` (required) is the folder number of the reference angle, e.g. the center cam. Output next to `-o`:
 
 | file | what |
@@ -73,8 +75,9 @@ xmllint or lxml); `--cache-dir`/`--no-cache`; `--jobs N`.
 3. Right-click the **duplicate** > **Convert Compound Clips (Timelines) to Multicam Clips**. This cannot be undone, which is why you duplicate first.
 4. Check the angles (see Unverified), then edit with the multicam clip.
 
-Studio only, **not built yet**: with Studio's external scripting API a later version could push the clips and timeline straight
-into the open project instead of importing a file. It still could not sync or create multicam clips by itself in 18.6.
+Studio only: the window's **Send to Resolve** button calls `MediaPool.ImportTimelineFromFile` on the open project when Resolve Studio's scripting module is installed (the usual Mac, Linux, and Windows paths, or `RESOLVE_SCRIPT_API`). The button stays disabled, with a tooltip, when that file is not on disk. The check does not connect to Resolve. The import itself runs in a short-lived child process so a Resolve that is not answering cannot freeze the window. 18.6 still cannot waveform-sync or create the multicam clip from the script; after the import you still duplicate the timeline and run Convert Compound Clips (Timelines) to Multicam Clips.
+
+The FCPXML wraps `<event>` in `<library location="file:///…/">`. The location is the gig folder (the parent of the angle folders) as a file URL: percent-encoded, with a trailing slash. Resolve 18.6 refused the previous file with `Unable to find inherited value for key "library"`. The wrapper validates against the FCPXML 1.8 DTD.
 
 ## How sync and placement work
 
@@ -123,6 +126,40 @@ spacing; (4) the 1 s tolerance ignored clock drift on 3 h clips; (5) no per-came
 Clips whose frame rate differs from the timeline's are still placed but warned about (Resolve conforms them). `--fps` overrides
 the timeline rate.
 
+## Desktop window
+
+`python3 gui.py`
+
+![The window: angle grid, settings, and the per-clip results](docs/screenshots/window.png)
+
+- Choose the gig folder with Browse, or drop the folder on the window. An output path is optional; the default is `<gig folder>/<gig name>.fcpxml`.
+- The angle map is the 3×3 or 4×4 grid Resolve's multicam viewer uses, reading order, with each folder's name and clip count. Click a tile to make it the reference.
+- The settings are the CLI options you actually change: fps override, minimum PSR, low-confidence PSR, probe spacing, order check, reverse lanes, the experimental multicam file, an overrides file, the debug probe log, and the audio cache.
+- **Dry run** and **Sync & write** run on a worker thread, with a progress bar, a live log, and **Cancel**.
+- The results table is one row per clip: angle, file, status (OK green, LOW amber, FLAG red), timeline position as timecode, PSR, slices that agreed, drift, and notes. "Show only LOW and flagged" hides the OK rows.
+- Select a flagged or LOW row and **Write override for selected…** to store a manual position (seconds on the reference timeline) or an exclusion in the overrides file. The next sync picks that file up.
+- **Open output folder** and **Open report** use the system file manager. The last folder and the settings are remembered in `~/.config/multicam-folder-sync/gui.json`.
+- Paths with spaces and non-ASCII names are fine; nothing is passed through a shell.
+
+## Multiview render
+
+Optional, after a real sync (not a dry run). A checkbox in the window, or `--multiview` on the command line. ffmpeg writes one mp4 of every angle in the same 3×3 or 4×4 grid, each tile labeled with its angle number and folder name, with the reference angle's audio. A gap is black with **NO INPUT**. Empty grid slots (6 cameras in a 3×3, for example) stay black and unlabeled.
+
+```
+python3 multicam_sync.py /path/to/gig --ref 5 -o gig.fcpxml --multiview
+python3 multicam_sync.py /path/to/gig --ref 5 --multiview --multiview-preview
+```
+
+`--multiview-preview` is 960×540 at a low bitrate, for a quick look on the 2013 Mac Pro. Full size is 1920×1080. On a Mac, ffmpeg's VideoToolbox H.264 encoder is used when that build of ffmpeg lists `h264_videotoolbox` (with a software fallback). Everywhere else the encoder is libx264 `veryfast`. One ffmpeg process reads the sources and writes the mp4; it does not make a giant intermediate per angle. The progress bar follows ffmpeg's clock.
+
+**Text overlay.** `--overlay-text "Union Jaxx"` (or the checkbox, plus **Use folder name** to fill the gig folder's name). Position is `--overlay-vpos top|bottom` and `--overlay-hpos left|center|right`. `--overlay-size` is the pixel size at 1920×1080 (the preview scales it down). The text sits on a semi-transparent black box. An empty string draws nothing.
+
+**One timecode for the whole picture**, not per tile and not per clip. `--timecode` and `--tc-start 00:00:00:00` (the default). `00:00:00:00`, or whatever you put in `--tc-start` (the window has a 01:00:00:00 button), is the first frame of the reference angle's **first file**. It then runs straight through spanned reference files at the timeline frame rate. It is non-drop: the frame field counts 0–23 at 23.976 and 0–29 at 29.97, which is how an editor's NDF counter works, so it is not wall-clock time.
+
+If some other angle starts before that first reference frame, the multiview includes that pre-roll and the counter goes negative with a leading minus, for example `-00:00:12:05`. It is not clamped to zero. With a start of `01:00:00:00` the same pre-roll counts down (`00:59:47:19`) and a minus appears only if the count actually passes through zero. Position is `--tc-vpos` and `--tc-hpos`.
+
+The burns use ffmpeg drawtext and a font found at runtime: the DejaVu file shipped in `fonts/`, then the usual macOS / Linux / Windows paths, then `fc-list`. If none of those exist the video is still rendered and the log says the labels were skipped. Characters that mean something to a filtergraph (colon, apostrophe, percent, backslash, comma, brackets) are escaped; Unicode is passed through as UTF-8. DejaVu does not contain CJK glyphs, so a Japanese folder name may show as boxes unless a system font that has those glyphs is chosen.
+
 ## Overrides (manual positions)
 
 A JSON or CSV file passed with `--overrides`. Keys are `<folder name>/<file name>` (or just the file name). Positions are in
@@ -141,9 +178,13 @@ each video track an angle in track order, so V1 becomes Angle 1. If Resolve turn
 `--reverse-lanes` (angle 1 on the top track). An angle with no placed clips leaves an empty track, which may shift later angles,
 so the tool warns about it.
 
+## What changed in 0.3
+
+The sync decisions are unchanged. The FCPXML now has a `<library>` element around the event, because Resolve 18.6 rejected the 0.2 file. The window, the multiview, and Send to Resolve are new. `--multiview` and the overlay / timecode flags are off unless you ask for them, so a plain sync command writes the same files as 0.2 (plus the library wrapper inside the FCPXML).
+
 ## Unverified: Joshua to check in Resolve 18.6 Studio
 
-1. The FCPXML imports without errors (it validates against Apple's FCPXML 1.8 DTD, but Resolve is the real test).
+1. The FCPXML imports without the "library" error (it validates against Apple's FCPXML 1.8 DTD, and the event is now inside `<library>`; Resolve is the real test).
 2. **Angle order** after the convert step: folder 1 is Angle 1 (else `--reverse-lanes`).
 3. Several clips on one track of the converted multicam all appear on that angle (not just the first clip).
 4. Audio on each angle survives the conversion; the multicam clip's audio source is what you expect.
@@ -152,13 +193,17 @@ so the tool warns about it.
 7. Optional: whether `*_multicam_experimental.fcpxml` (a real mc-clip) imports as a multicam clip directly. Experimental; the
    stacked timeline is the supported route.
 8. Real-world confidence: PSR numbers on real room-mic audio (the test audio is synthetic, so real scores will be lower).
+9. The multiview: labels readable, NO INPUT in the gaps, reference audio in the right place, and the burned timecode at the first frame of the reference's first file (negative during pre-roll).
+10. Send to Resolve, with Studio open and a project current. The free version has no scripting module; the button should stay disabled there.
 
 ## Tests
 
 ```
-python3 -m unittest discover -s tests -v        # ~45 s with the slow test; needs ffmpeg
+python3 -m unittest discover -s tests -v        # needs ffmpeg; the GUI smoke test uses QT_QPA_PLATFORM=offscreen
 MCSYNC_SLOW=1 python3 -m unittest discover -s tests -v   # adds the 70-minute engine test
 ```
+
+The extra tests cover the engine progress callback, cancellation, the per-clip result rows, the overrides writer, drawtext escaping, the multiview filter graph (including a negative timecode of `-00:00:12:05`), a short synthetic multiview render, and an offscreen open of the window.
 
 Synthetic media (shared noise soundtracks, known offsets) covers: multiple clips per angle, a missing segment, an angle starting
 before the reference, a clip with unrelated audio (flagged), a clip with no audio (flagged), timecode and back-to-back reference
@@ -171,5 +216,11 @@ reference with a 25 minute clip that starts 17 minutes in.
 
 ## Files
 
-`multicam_sync.py` (the tool), `tests/`, `QUICKSTART.md`, `overrides.example.*`, `requirements.txt`. Based on the FCPXML writer of
-the ATEM converter in `/workspace/auto-switcher/atem_to_multicam.py`, but standalone (stdlib + numpy only).
+`multicam_sync.py` (the tool), `gui.py` (the window), `multiview.py`, `resolve_send.py`, `tests/`, `fonts/DejaVuSans.ttf`, `QUICKSTART.md`, `overrides.example.*`, `requirements.txt`, `packaging/`. Based on the FCPXML writer of
+the ATEM converter in `/workspace/auto-switcher/atem_to_multicam.py`, but standalone (stdlib + numpy, plus PySide6 for the window).
+
+## Packaging
+
+On the Mac, `packaging/build_macos.sh` builds an unsigned `dist/Multicam Folder Sync.app` with PyInstaller. Gatekeeper will block the first ordinary double-click. Right-click the app, choose Open, and confirm Open. ffmpeg is not inside the app; it still has to be on PATH (`/usr/local/bin` is fine).
+
+On Linux, `packaging/run_linux.sh` is the way to start the window. An AppImage is not produced here: it needs a desktop packaging run on the machine that will use it, and the shell script is the supported path. No accounts, no signing service, no secrets.

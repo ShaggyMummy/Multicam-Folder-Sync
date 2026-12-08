@@ -7,7 +7,8 @@ multicam clip. Your media is only read, never changed.
 ## 1. Install (once, ~10 minutes)
 1. Python 3.10 from python.org (https://www.python.org/downloads/macos/, "macOS 64-bit universal2 installer"). Check:
    `python3 --version`
-2. numpy: `python3 -m pip install numpy`
+2. numpy and, for the window, PySide6: `python3 -m pip install -r requirements.txt`
+   (PySide6 6.7 or 6.8; both run on Monterey 12 with Python 3.10.)
 3. ffmpeg + ffprobe. On Monterey the easiest is static builds (Homebrew may compile from source, which takes hours):
    download the **ffmpeg** and **ffprobe** zips from https://evermeet.cx/ffmpeg/ , unzip, and copy both files to
    `/usr/local/bin`. First run: right-click each file > Open (Gatekeeper). Or: `brew install ffmpeg` if you prefer.
@@ -28,7 +29,9 @@ The leading number is the angle number: 1 top-left, 2 top-middle, 3 top-right, 4
 (3x3 grid, up to 9 angles; 10-16 angles use a 4x4 grid in the same reading order). Folders without a number are ignored.
 
 ## 3. Run
-First a dry run (writes nothing, shows the angle map, grid and sync results):
+The window, if you want it: `python3 gui.py`. Drop the gig folder on it, click the reference tile, then Dry run or Sync & write.
+
+Or the command line. First a dry run (writes nothing, shows the angle map, grid and sync results):
 ```
 python3 multicam_sync.py ~/Movies/MyGig --ref 5 --dry-run
 ```
@@ -37,6 +40,7 @@ Then for real:
 python3 multicam_sync.py ~/Movies/MyGig --ref 5 -o ~/Movies/MyGig_synced.fcpxml
 ```
 It writes `MyGig_synced.fcpxml`, `MyGig_synced_sync_report.csv` and `..._sync_report.txt` next to it.
+Add `--multiview` to also write a synced grid video (`--multiview-preview` for a small 960×540 file). `--timecode` burns one counter for the whole grid; time before the reference's first frame shows as `-00:00:12:05`, not as zero.
 A 1-hour, 6-camera gig takes a few minutes (most of it is ffmpeg reading the files). Re-runs are faster (audio is cached).
 
 Read the summary first:

@@ -16,6 +16,7 @@ import argparse
 import bisect
 import csv
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -26,7 +27,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -37,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("ERROR: numpy is required.  Install it with:  python3 -m pip install numpy")
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mts", ".m2ts", ".mxf", ".mkv", ".avi", ".mpg", ".mpeg", ".mpeg4", ".ts"}
 MAX_RESOLVE_ANGLES = 16
@@ -50,8 +51,50 @@ class ToolError(Exception):
     """A problem the user can fix; printed without a traceback."""
 
 
+class Cancelled(Exception):
+    """The caller asked the run to stop (GUI Cancel). Not a user-input error."""
+
+
 def log(msg: str = "") -> None:
     print(msg, file=sys.stderr, flush=True)
+
+
+def _accepts_fraction(callback) -> bool:
+    """True when `callback(message, fraction)` is safe. The CLI logger and the old
+    one-argument progress hooks stay one-argument, so they print the same lines as before."""
+    try:
+        params = list(inspect.signature(callback).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    return len(positional) >= 2 or any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+
+
+def _emit_progress(callback, message: str, fraction: Optional[float] = None) -> None:
+    """Report a progress line. A fraction is passed only to callbacks that accept it,
+    so the CLI's stderr text does not change."""
+    if callback is None:
+        return
+    if fraction is not None and _accepts_fraction(callback):
+        callback(message, fraction)
+    else:
+        callback(message)
+
+
+def _emit_fraction(callback, message: str, fraction: float) -> None:
+    """A bar update that the CLI logger never sees (it only accepts one argument)."""
+    if callback is not None and _accepts_fraction(callback):
+        callback(message, fraction)
+
+
+def _cancelled(cancel) -> bool:
+    """`cancel` is a threading.Event (has is_set) or a zero-arg callable."""
+    if cancel is None:
+        return False
+    is_set = getattr(cancel, "is_set", None)
+    if callable(is_set):
+        return bool(is_set())
+    return bool(cancel())
 
 
 # ============================================================================ small helpers
@@ -327,22 +370,43 @@ def _cache_path(cache_dir: Optional[Path], clip: Clip, rate: int) -> Optional[Pa
     return cache_dir / f"{key}.npy"
 
 
-def extract_audio(clip: Clip, rate: int, cache_dir: Optional[Path]) -> np.ndarray:
+def extract_audio(clip: Clip, rate: int, cache_dir: Optional[Path], cancel=None) -> np.ndarray:
     """Decode the first audio stream to mono int16 at `rate` (ffmpeg does the downmix and resample, so a 1 h clip
-    is ~29 MB at 4 kHz; the full-rate audio is never held in Python)."""
+    is ~29 MB at 4 kHz; the full-rate audio is never held in Python).
+
+    With no cancel callback the decode is one blocking ffmpeg call, same as before. With one, the process is
+    polled so Cancel can kill a long extract."""
     cp = _cache_path(cache_dir, clip, rate)
     if cp is not None and cp.exists():
         try:
             return np.load(cp)
         except (OSError, ValueError):
             pass
+    if _cancelled(cancel):
+        raise Cancelled("Cancelled.")
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(clip.path), "-map", "0:a:0", "-vn", "-sn", "-dn",
            "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"]
-    proc = subprocess.run(cmd, capture_output=True)
-    if proc.returncode != 0 or not proc.stdout:
-        msg = proc.stderr.decode("utf-8", "replace").strip().splitlines()
-        raise ToolError(f"ffmpeg could not decode audio from {clip.path.name}: {msg[-1] if msg else 'no audio output'}")
-    arr = np.frombuffer(proc.stdout, dtype="<i2")
+    if cancel is None:
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode != 0 or not proc.stdout:
+            msg = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise ToolError(f"ffmpeg could not decode audio from {clip.path.name}: {msg[-1] if msg else 'no audio output'}")
+        raw = proc.stdout
+    else:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        while True:
+            try:
+                raw, err = proc.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if _cancelled(cancel):
+                    proc.kill()
+                    proc.communicate()
+                    raise Cancelled("Cancelled.")
+        if proc.returncode != 0 or not raw:
+            msg = err.decode("utf-8", "replace").strip().splitlines()
+            raise ToolError(f"ffmpeg could not decode audio from {clip.path.name}: {msg[-1] if msg else 'no audio output'}")
+    arr = np.frombuffer(raw, dtype="<i2")
     if cp is not None:
         try:
             cache_dir.mkdir(parents=True, exist_ok=True)
@@ -420,7 +484,7 @@ def threshold_for(n_lags: float, base: float) -> float:
 
 
 def correlate(refs: List[np.ndarray], probes: List[Probe], rate: int, min_overlap_s: float, progress=None,
-              npeaks: int = 3) -> None:
+              npeaks: int = 3, cancel=None) -> None:
     """Block-wise (overlap-save) GCC-PHAT of every probe against every reference array.
     Fills probe.results[ref index] = [(PSR, lag), ...] (up to `npeaks` separate peaks, best first) where lag is the
     sample of the reference that the probe's first sample lines up with (negative = starts before the reference).
@@ -447,6 +511,8 @@ def correlate(refs: List[np.ndarray], probes: List[Probe], rate: int, min_overla
         last = lr + pmax - 2
         t0 = time.time()
         for s0 in range(0, last + 1, stride):
+            if _cancelled(cancel):
+                raise Cancelled("Cancelled.")
             active = [pr for pr in probes if bounds[id(pr)][1] >= bounds[id(pr)][0]
                       and max(bounds[id(pr)][0], s0) < min(bounds[id(pr)][1] + 1, s0 + stride)]
             if not active:
@@ -754,8 +820,8 @@ class Analyzer:
     def tol_agree(self, c: Clip) -> float:
         return self.TOL_AGREE + self.DRIFT * len(c.audio) / self.opts.rate
 
-    def __init__(self, root: Path, opts: Options, progress=log):
-        self.root, self.opts, self.progress = root, opts, progress
+    def __init__(self, root: Path, opts: Options, progress=log, cancel=None):
+        self.root, self.opts, self.progress, self.cancel = root, opts, progress, cancel
         self.warnings: List[str] = []
         self.dbg: List[str] = []
         self.votes: Dict[int, List[Vote]] = {}       # id(clip) -> votes
@@ -763,6 +829,13 @@ class Analyzer:
         self.final_probes: Dict[int, List[Vote]] = {}
 
     # ---- small utilities
+    def _check_cancel(self) -> None:
+        if _cancelled(self.cancel):
+            raise Cancelled("Cancelled.")
+
+    def note(self, message: str, fraction: Optional[float] = None) -> None:
+        _emit_progress(self.progress, message, fraction)
+
     def D(self, line: str) -> None:
         if self.opts.debug:
             self.dbg.append(line)
@@ -816,11 +889,15 @@ class Analyzer:
         if not clips:
             raise ToolError("No video files found in any angle folder "
                             f"(looked for {', '.join(sorted(VIDEO_EXTS))}).")
-        progress = self.progress
         # ---- probe media
-        progress(f"Probing {len(clips)} clip(s) in {len(angles)} angle(s)...")
+        self._check_cancel()
+        self.note(f"Probing {len(clips)} clip(s) in {len(angles)} angle(s)...", 0.02)
         with ThreadPoolExecutor(max_workers=max(1, opts.jobs)) as ex:
-            list(ex.map(probe_clip, clips))
+            futs = [ex.submit(probe_clip, c) for c in clips]
+            for i, fut in enumerate(as_completed(futs), start=1):
+                fut.result()
+                self._check_cancel()
+                _emit_fraction(self.progress, f"Probing {i}/{len(clips)}", 0.02 + 0.06 * i / max(1, len(clips)))
         for c in clips:
             if c.error:
                 c.status = "skipped"
@@ -844,7 +921,7 @@ class Analyzer:
         ok = [c for c in clips if not c.error]
         sizes = {(c.width, c.height) for c in ok}
         if len(sizes) > 1:
-            progress("note: angles have different resolutions: " + ", ".join(f"{w}x{h}" for w, h in sorted(sizes)))
+            self.note("note: angles have different resolutions: " + ", ".join(f"{w}x{h}" for w, h in sorted(sizes)))
         drop = bool(first.tc_drop)
 
         # ---- audio extraction
@@ -855,16 +932,21 @@ class Analyzer:
             return "position" in o or bool(o.get("exclude"))
         need = [c for c in ok if c.has_audio and not skip_audio(c)]
         need_audio = list({id(c): c for c in need + [c for c in ref_clips if c.has_audio]}.values())
-        progress(f"Extracting audio ({opts.rate} Hz mono) from {len(need_audio)} clip(s)...")
+        self.note(f"Extracting audio ({opts.rate} Hz mono) from {len(need_audio)} clip(s)...", 0.08)
 
         def get_audio(c: Clip):
             try:
-                c.audio = extract_audio(c, opts.rate, opts.cache_dir)
+                c.audio = extract_audio(c, opts.rate, opts.cache_dir, cancel=self.cancel)
                 c.silent = float(np.sqrt(np.mean(c.audio[::7].astype(np.float64) ** 2))) < 2.0
             except ToolError as exc:
                 c.error = str(exc)
         with ThreadPoolExecutor(max_workers=max(1, opts.jobs)) as ex:
-            list(ex.map(get_audio, need_audio))
+            futs = [ex.submit(get_audio, c) for c in need_audio]
+            for i, fut in enumerate(as_completed(futs), start=1):
+                fut.result()
+                self._check_cancel()
+                _emit_fraction(self.progress, f"Extracting audio {i}/{len(need_audio)}",
+                               0.08 + 0.14 * i / max(1, len(need_audio)))
         for c in need_audio:
             if c.error and c.status != "skipped":
                 c.status = "skipped"
@@ -940,12 +1022,15 @@ class Analyzer:
             ps = make_probes(c, opts.rate, opts.probe_s, count=n_full(c))
             self.probes[id(c)] = list(ps)
             probes += ps
-        self.progress(f"Correlating {len(self.targets)} clip(s) ({len(probes)} slices) against "
-                      f"{len(self.ref_arrays)} reference clip(s)...")
+        nrefs = max(1, len(self.ref_arrays))
+        self.note(f"Correlating {len(self.targets)} clip(s) ({len(probes)} slices) against "
+                  f"{len(self.ref_arrays)} reference clip(s)...", 0.25)
 
         def prog(j, secs):
-            self.progress(f"    vs reference clip {self.ref_clips[self.ref_index[j]].path.name}: {secs:.1f}s")
-        correlate(self.ref_arrays, probes, opts.rate, opts.min_overlap_s, prog)
+            self.note(f"    vs reference clip {self.ref_clips[self.ref_index[j]].path.name}: {secs:.1f}s",
+                      0.25 + 0.50 * (j + 1) / nrefs)
+        self._check_cancel()
+        correlate(self.ref_arrays, probes, opts.rate, opts.min_overlap_s, prog, cancel=self.cancel)
         for c in self.targets:
             self.add_votes(c, self.probes[id(c)], "full", self.ref_index, opts.min_psr)
 
@@ -1202,7 +1287,9 @@ class Analyzer:
                 continue
             covered += 1
             pr = Probe(c, q, P, "verify", group=1000000 + q)
-            correlate([seg], [pr], rate, 0.95 * P / rate)
+            self._check_cancel()
+            _emit_fraction(self.progress, f"Verifying {c.path.name}", 0.78)
+            correlate([seg], [pr], rate, 0.95 * P / rate, cancel=self.cancel)
             self.probes.setdefault(id(c), []).append(pr)
             thr = threshold_for(len(seg) - P, opts.min_psr)
             self.add_votes(c, [pr], "verify", None, thr, seg_t0=g0)
@@ -1317,7 +1404,8 @@ class Analyzer:
                 ps = make_probes(c, rate, opts.probe_s, count=8, kind="bounded")
                 if not ps:
                     continue
-                correlate([seg], ps, rate, opts.min_overlap_s)
+                self._check_cancel()
+                correlate([seg], ps, rate, opts.min_overlap_s, cancel=self.cancel)
                 self.probes[id(c)] = self.probes.get(id(c), []) + ps
                 thr = threshold_for((hi - lo) * rate + 1, opts.min_psr)
                 self.votes[id(c)] = [v for v in self.votes.get(id(c), []) if v.kind != "bounded"]
@@ -1383,9 +1471,12 @@ class Analyzer:
         return L
 
 
-def analyze(root: Path, opts: Options, progress=log) -> Plan:
-    """Discover, probe, extract audio, sync. Returns a Plan holding the placed clips (not yet written anywhere)."""
-    return Analyzer(root, opts, progress).run()
+def analyze(root: Path, opts: Options, progress=log, cancel=None) -> Plan:
+    """Discover, probe, extract audio, sync. Returns a Plan holding the placed clips (not yet written anywhere).
+
+    `progress` receives a message string. If it accepts a second argument, that argument is a fraction from 0 to 1.
+    `cancel` is a threading.Event or a zero-arg callable; when it is set, the run raises Cancelled."""
+    return Analyzer(root, opts, progress, cancel).run()
 
 
 def finalize(plan: Plan) -> Plan:
@@ -1502,15 +1593,29 @@ def _clip_el(parent, c: Clip, assets, fmt_id, plan: Plan, offset: Fraction, lane
     return ET.SubElement(parent, "asset-clip", **attrs)
 
 
+def library_location(folder: Path) -> str:
+    """file URL of the gig folder (the parent of the angle folders), with a trailing slash.
+
+    Resolve 18.6 rejects an FCPXML whose <event> is not inside <library>, with
+    'Unable to find inherited value for key "library"'. The location is percent-encoded
+    (spaces become %20) and ends with a slash because it names a directory.
+    """
+    uri = folder.resolve().as_uri()
+    return uri if uri.endswith("/") else uri + "/"
+
+
 def build_fcpxml(plan: Plan, name: str) -> bytes:
     """Stacked-lanes timeline: angle 1 on the primary storyline (V1), angle 2 on lane 1 (V2), and so on.
-    --reverse-lanes puts angle 1 on the top lane instead.  Gaps keep each lane contiguous."""
+    --reverse-lanes puts angle 1 on the top lane instead.  Gaps keep each lane contiguous.
+
+    The event sits in <library location="file:///.../">. Resolve 18.6 needs that wrapper."""
     fd = 1 / plan.fps
     total = plan.duration_frames
     ids = _Ids()
     root = ET.Element("fcpxml", version=FCPXML_VERSION)
     res, seq_fmt, assets = _resources(plan, root, ids)
-    ev = ET.SubElement(root, "event", name=name)
+    lib = ET.SubElement(root, "library", location=library_location(plan.root))
+    ev = ET.SubElement(lib, "event", name=name)
     proj = ET.SubElement(ev, "project", name=f"{name} (synced angles)")
     seq = ET.SubElement(proj, "sequence", format=seq_fmt, duration=fmt_time(total * fd), tcStart="0s",
                         tcFormat=_tcf(plan), audioLayout="stereo", audioRate="48k")
@@ -1553,6 +1658,7 @@ def build_multicam_fcpxml(plan: Plan, name: str) -> bytes:
     ids = _Ids()
     root = ET.Element("fcpxml", version=FCPXML_VERSION)
     res, seq_fmt, assets = _resources(plan, root, ids)
+    lib = ET.SubElement(root, "library", location=library_location(plan.root))
     mc_id = ids()
     media = ET.SubElement(res, "media", id=mc_id, name=f"{name} Multicam")
     mc = ET.SubElement(media, "multicam", format=seq_fmt, tcStart="0s", tcFormat=_tcf(plan))
@@ -1565,7 +1671,7 @@ def build_multicam_fcpxml(plan: Plan, name: str) -> bytes:
                 ET.SubElement(el, "gap", name="Gap", offset=fmt_time(off * fd), start="0s", duration=fmt_time(dur * fd))
             else:
                 _clip_el(el, c, assets, seq_fmt, plan, off * fd, None)
-    ev = ET.SubElement(root, "event", name=name)
+    ev = ET.SubElement(lib, "event", name=name)
     proj = ET.SubElement(ev, "project", name=f"{name} (multicam, experimental)")
     seq = ET.SubElement(proj, "sequence", format=seq_fmt, duration=fmt_time(total * fd), tcStart="0s",
                         tcFormat=_tcf(plan), audioLayout="stereo", audioRate="48k")
@@ -1679,6 +1785,226 @@ def summary_text(plan: Plan, written: Optional[List[Path]] = None, dry: bool = F
     return "\n".join(L)
 
 
+def nominal_fps(fps: Fraction) -> int:
+    """Frame count modulus for non-drop timecode: 24 for 23.976, 30 for 29.97."""
+    return max(1, int(round(float(fps))))
+
+
+def format_timecode(frames: int, fps: Fraction) -> str:
+    """Non-drop HH:MM:SS:FF. A negative frame count is a leading minus, never clamped to zero.
+
+    The frame field counts 0 .. nominal-1 at the rounded timeline rate, which is how an editor's
+    non-drop timecode counts frames (29.97 uses 30 frame numbers per timecode second).
+    """
+    nominal = nominal_fps(fps)
+    sign = "-" if frames < 0 else ""
+    n = abs(int(frames))
+    ff = n % nominal
+    sec = n // nominal
+    ss = sec % 60
+    mm = (sec // 60) % 60
+    hh = sec // 3600
+    return f"{sign}{hh:02d}:{mm:02d}:{ss:02d}:{ff:02d}"
+
+
+def parse_timecode(text: str, fps: Fraction) -> int:
+    """'HH:MM:SS:FF' -> frame count at the timeline's nominal rate. The start-TC field is never negative."""
+    m = re.fullmatch(r"(\d{2}):(\d{2}):(\d{2}):(\d{2})", text.strip())
+    if not m:
+        raise ToolError(f"timecode must look like 00:00:00:00 or 01:00:00:00, not {text!r}")
+    hh, mm, ss, ff = (int(x) for x in m.groups())
+    nominal = nominal_fps(fps)
+    if mm >= 60 or ss >= 60 or ff >= nominal:
+        raise ToolError(f"timecode {text!r} is not valid at {fps_label(fps)} fps")
+    return ((hh * 60 + mm) * 60 + ss) * nominal + ff
+
+
+def clip_status_label(c: Clip) -> str:
+    """OK, LOW, FLAG, or SKIP. LOW is placed but weak; FLAG is left out; SKIP could not be read."""
+    if c.status == "placed" and c.low_conf:
+        return "LOW"
+    if c.status == "placed":
+        return "OK"
+    if c.status == "skipped":
+        return "SKIP"
+    return "FLAG"
+
+
+@dataclass
+class ClipResult:
+    """One row of the sync report, for the GUI table and for tests. Plain values, no numpy."""
+    angle: int
+    folder_number: int
+    folder: str
+    file: str
+    rel: str
+    status: str
+    position_s: Optional[float]
+    timecode: str
+    psr: Optional[float]
+    probes_ok: int
+    probes_total: int
+    drift_ms: Optional[float]
+    notes: str
+    method: str
+    path: str
+
+
+def clip_results(plan: Plan) -> List[ClipResult]:
+    """Structured per-clip results. `timecode` is where the clip sits on the written timeline (always >= 0,
+    because the timeline starts at the earliest clip). `position_s` is the reference-timeline second used
+    by the overrides file."""
+    rows: List[ClipResult] = []
+    for a_idx, a in enumerate(plan.angles, start=1):
+        for c in a.clips:
+            psr = c.psr if c.psr is not None else c.best_psr
+            rows.append(ClipResult(
+                angle=a_idx, folder_number=a.number, folder=a.name, file=c.path.name, rel=c.rel,
+                status=clip_status_label(c), position_s=c.position,
+                timecode="" if c.offset_frames is None else format_timecode(c.offset_frames, plan.fps),
+                psr=psr, probes_ok=c.probes_ok, probes_total=c.probes_total, drift_ms=c.drift_ms,
+                notes="; ".join(c.notes), method=c.method, path=str(c.path),
+            ))
+    return rows
+
+
+def upsert_override(path: Path, key: str, *, position: Optional[float] = None, exclude: bool = False) -> None:
+    """Add or replace one entry in a JSON or CSV overrides file, creating the file if needed.
+
+    `key` is "folder/file" (or a bare file name). CSV is used when the suffix is .csv; everything else
+    is JSON, which is what the examples and the GUI write. An exclusion replaces a position and the
+    other way around.
+    """
+    if not exclude and position is None:
+        raise ToolError("an override needs a position in seconds, or exclude")
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".csv":
+        rows: List[dict] = []
+        if path.exists() and path.stat().st_size:
+            with path.open(newline="", encoding="utf-8-sig") as fh:
+                rows = list(csv.DictReader(fh))
+        new = {
+            "file": key,
+            "position_s": "" if exclude else f"{float(position):.3f}",
+            "exclude": "true" if exclude else "",
+        }
+        out = [new if (row.get("file") or "").strip() == key else {
+            "file": row.get("file", ""),
+            "position_s": row.get("position_s", ""),
+            "exclude": row.get("exclude", ""),
+        } for row in rows]
+        if not any((row.get("file") or "").strip() == key for row in rows):
+            out.append(new)
+        with path.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=["file", "position_s", "exclude"])
+            w.writeheader()
+            w.writerows(out)
+        return
+    data: dict = {}
+    if path.exists() and path.stat().st_size:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ToolError(f"{path} is not a JSON object of overrides")
+    data[key] = {"exclude": True} if exclude else float(position)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+@dataclass
+class RunResult:
+    """What a GUI (or the CLI) gets back from one sync: the plan, the files written, and one row per clip."""
+    plan: Plan
+    written: List[Path]
+    summary: str
+    rows: List[ClipResult]
+    dry_run: bool
+    fcpxml: Optional[Path] = None
+    report_txt: Optional[Path] = None
+    report_csv: Optional[Path] = None
+    probes_txt: Optional[Path] = None
+    multiview_path: Optional[Path] = None
+
+
+def _release_audio(plan: Plan) -> None:
+    """Drop decoded audio. The report is already computed; ffmpeg reads the picture files itself."""
+    for c in plan.clips:
+        c.audio = None
+
+
+def run_sync(root: Path, opts: Options, *, output: Optional[Path] = None, dry_run: bool = False,
+             experimental: bool = False, dtd: Optional[Path] = None, debug_probes: bool = False,
+             multiview=None, progress=log, cancel=None) -> RunResult:
+    """Analyse, and unless this is a dry run, write the FCPXML, the reports, and an optional multiview.
+
+    The files and the stdout summary match what the CLI has always written. `multiview` is a
+    multiview.MultiviewOptions or None.
+    """
+    root = Path(root)
+    plan = analyze(root, opts, progress=progress, cancel=cancel)
+    _release_audio(plan)
+    name = output.stem if output else root.resolve().name
+    written: List[Path] = []
+    fcpxml = report_txt = report_csv = probes_txt = mv_path = None
+    if not dry_run:
+        out = output or Path(f"{root.resolve().name}.fcpxml")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        _emit_progress(progress, f"Writing {out.name}", 0.96)
+        out.write_bytes(build_fcpxml(plan, name))
+        written.append(out)
+        fcpxml = out
+        if experimental:
+            mc = out.with_name(f"{out.stem}_multicam_experimental.fcpxml")
+            mc.write_bytes(build_multicam_fcpxml(plan, name))
+            written.append(mc)
+        if dtd:
+            for p in list(written):
+                errs = validate_dtd(p, dtd)
+                if errs:
+                    plan.warnings.append(f"DTD check of {p.name}: " + " | ".join(errs))
+        csv_path = out.with_name(f"{out.stem}_sync_report.csv")
+        rows_raw = report_rows(plan)
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows_raw[0].keys()))
+            w.writeheader()
+            w.writerows(rows_raw)
+        written.append(csv_path)
+        report_csv = csv_path
+        txt_path = out.with_name(f"{out.stem}_sync_report.txt")
+        written.append(txt_path)
+        report_txt = txt_path
+        txt_path.write_text(summary_text(plan, written), encoding="utf-8")
+    if debug_probes:
+        dbg = (output or Path(f"{root.resolve().name}.fcpxml")).with_name(f"{name}_probes.txt")
+        dbg.parent.mkdir(parents=True, exist_ok=True)
+        dbg.write_text("\n".join(plan.debug) + "\n", encoding="utf-8")
+        written.append(dbg)
+        probes_txt = dbg
+    if multiview is not None and not dry_run:
+        from multiview import render_multiview
+        if fcpxml is None:
+            raise ToolError("multiview needs a written timeline")
+        mv_out = multiview.output
+        if mv_out is None:
+            suffix = "_multiview_preview.mp4" if multiview.preview else "_multiview.mp4"
+            mv_out = fcpxml.with_name(fcpxml.stem + suffix)
+        _emit_progress(progress, f"Rendering multiview {mv_out.name}", 0.97)
+
+        def mv_progress(message, fraction=None):
+            # The multiview fraction is the render's own 0..1. Show it past the sync.
+            overall = None if fraction is None else 0.97 + 0.03 * max(0.0, min(1.0, fraction))
+            _emit_progress(progress, message, overall)
+
+        mv_path = render_multiview(plan, multiview, mv_out, progress=mv_progress, cancel=cancel)
+        written.append(mv_path)
+        if report_txt is not None:
+            report_txt.write_text(summary_text(plan, written), encoding="utf-8")
+    elif multiview is not None and dry_run:
+        plan.warnings.append("multiview was not rendered because this is a dry run")
+    summary = summary_text(plan, written, dry=dry_run)
+    return RunResult(plan, written, summary, clip_results(plan), dry_run, fcpxml, report_txt, report_csv,
+                     probes_txt, mv_path)
+
+
 # ============================================================================ CLI
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1714,8 +2040,39 @@ def build_parser() -> argparse.ArgumentParser:
                     help="where extracted audio is cached between runs (default ~/.cache/multicam-folder-sync)")
     ap.add_argument("--no-cache", action="store_true", help="do not cache extracted audio")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 2), help="parallel ffmpeg/ffprobe jobs")
+    ap.add_argument("--multiview", action="store_true",
+                    help="after sync, also render one synced grid video (ATEM-style labels, reference audio)")
+    ap.add_argument("--multiview-preview", action="store_true",
+                    help="with --multiview: 960x540 low-bitrate preview instead of 1920x1080")
+    ap.add_argument("--multiview-output", type=Path, help="multiview mp4 path (default: next to the fcpxml)")
+    ap.add_argument("--overlay-text", default="", help="text burned on the multiview (default: none)")
+    ap.add_argument("--overlay-vpos", choices=["top", "bottom"], default="top", help="vertical position of --overlay-text")
+    ap.add_argument("--overlay-hpos", choices=["left", "center", "right"], default="center",
+                    help="horizontal position of --overlay-text")
+    ap.add_argument("--overlay-size", type=int, default=42, help="overlay font size in pixels at 1920x1080 (default 42)")
+    ap.add_argument("--timecode", action="store_true", help="burn one running timecode on the multiview")
+    ap.add_argument("--tc-start", default="00:00:00:00",
+                    help="timecode shown on the first frame of the reference angle's first file (default 00:00:00:00)")
+    ap.add_argument("--tc-vpos", choices=["top", "bottom"], default="bottom", help="vertical position of the timecode")
+    ap.add_argument("--tc-hpos", choices=["left", "center", "right"], default="center",
+                    help="horizontal position of the timecode")
     ap.add_argument("--version", action="version", version=__version__)
     return ap
+
+
+def _multiview_from_args(args):
+    """Build MultiviewOptions from CLI flags, or None when --multiview was not given."""
+    extras = bool(args.overlay_text or args.timecode or args.multiview_preview or args.multiview_output)
+    if extras and not args.multiview:
+        raise ToolError("--overlay-text, --timecode, --multiview-preview and --multiview-output require --multiview")
+    if not args.multiview:
+        return None
+    from multiview import MultiviewOptions
+    return MultiviewOptions(
+        preview=args.multiview_preview, overlay_text=args.overlay_text, overlay_vpos=args.overlay_vpos,
+        overlay_hpos=args.overlay_hpos, overlay_size=args.overlay_size, timecode=args.timecode,
+        tc_start=args.tc_start, tc_vpos=args.tc_vpos, tc_hpos=args.tc_hpos, output=args.multiview_output,
+    )
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1732,43 +2089,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                        ref_placement=args.ref_placement, overrides=args.overrides,
                        cache_dir=None if args.no_cache else args.cache_dir, jobs=args.jobs,
                        reverse_lanes=args.reverse_lanes)
-        plan = analyze(args.root, opts)
-        name = (args.output.stem if args.output else args.root.resolve().name)
-        written: List[Path] = []
-        if not args.dry_run:
-            out = args.output or Path(f"{args.root.resolve().name}.fcpxml")
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(build_fcpxml(plan, name))
-            written.append(out)
-            if args.experimental_multicam:
-                mc = out.with_name(f"{out.stem}_multicam_experimental.fcpxml")
-                mc.write_bytes(build_multicam_fcpxml(plan, name))
-                written.append(mc)
-            if args.dtd:
-                for p in list(written):
-                    errs = validate_dtd(p, args.dtd)
-                    if errs:
-                        plan.warnings.append(f"DTD check of {p.name}: " + " | ".join(errs))
-            csv_path = out.with_name(f"{out.stem}_sync_report.csv")
-            rows = report_rows(plan)
-            with csv_path.open("w", newline="", encoding="utf-8") as fh:
-                w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
-                w.writeheader()
-                w.writerows(rows)
-            written.append(csv_path)
-            txt_path = out.with_name(f"{out.stem}_sync_report.txt")
-            written.append(txt_path)
-            txt_path.write_text(summary_text(plan, written), encoding="utf-8")
-        if args.debug_probes:
-            dbg = (args.output or Path(f"{args.root.resolve().name}.fcpxml")).with_name(
-                f"{name}_probes.txt")
-            dbg.parent.mkdir(parents=True, exist_ok=True)
-            dbg.write_text("\n".join(plan.debug) + "\n", encoding="utf-8")
-            written.append(dbg)
-        print(summary_text(plan, written, dry=args.dry_run))
+        result = run_sync(args.root, opts, output=args.output, dry_run=args.dry_run,
+                          experimental=args.experimental_multicam, dtd=args.dtd, debug_probes=args.debug_probes,
+                          multiview=_multiview_from_args(args))
+        print(result.summary)
         if args.debug_probes and args.dry_run:
-            print(f"Debug probe log written to {written[-1]}")
+            print(f"Debug probe log written to {result.probes_txt}")
         return 0
+    except Cancelled:
+        print("Interrupted.", file=sys.stderr)
+        return 130
     except ToolError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

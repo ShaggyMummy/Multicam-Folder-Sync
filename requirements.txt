@@ -1,3 +1,10 @@
-# Runtime: numpy only (plus the ffmpeg and ffprobe programs on PATH).
+# Runtime for the sync engine: numpy, plus the ffmpeg and ffprobe programs on PATH.
+# The desktop window also needs PySide6. The CLI does not import it.
+#
+# PySide6 6.7 and 6.8 both run on macOS 12 Monterey with Python 3.10.
+# 6.7 wheels are tagged macosx_11_0; 6.8 wheels are tagged macosx_12_0.
+# Both are universal2 (Intel and Apple Silicon), which covers the 2013 Mac Pro.
+# The upper bound stays below 6.9 so a later build cannot silently require a newer macOS.
 numpy>=1.22
+PySide6>=6.7.3,<6.9
 # Optional: lxml is used only by the tests / --dtd check when xmllint is not installed.

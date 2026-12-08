@@ -135,6 +135,19 @@ class SyncScenario(unittest.TestCase):
         self.assertEqual(lanes[5], ["T001"])      # angle 6 (folder 10); angle 5 is empty (its clip was flagged)
         self.assertTrue(any("angle 5" in w and "NO clips" in w for w in self.plan.warnings))
         self.assertNotIn("R0002", [e.get("name") for e in root.iter("asset-clip")])
+        # Resolve 18.6: event must inherit a library, or import fails on line 4.
+        lib = root.find("library")
+        self.assertIsNotNone(lib)
+        self.assertIsNone(root.find("event"))
+        self.assertEqual(lib.find("event").find("project").tag, "project")
+        loc = lib.get("location")
+        self.assertTrue(loc.startswith("file:///"), loc)
+        self.assertTrue(loc.endswith("/"), loc)
+        self.assertNotIn(" ", loc)
+        self.assertIn("%20", loc)
+        from urllib.parse import unquote, urlparse
+        decoded = unquote(urlparse(loc).path)
+        self.assertTrue(decoded.rstrip("/").endswith("gig with spaces é"), decoded)
 
     def test_experimental_multicam_dtd(self):
         xml = ms.build_multicam_fcpxml(self.plan, "gig")
@@ -144,6 +157,10 @@ class SyncScenario(unittest.TestCase):
             self.assertEqual(ms.validate_dtd(path, DTD), [])
         text = xml.decode()
         self.assertEqual(text.count("<mc-angle "), 6)
+        root = ET.fromstring(text.split("\n\n", 1)[1])
+        self.assertIsNotNone(root.find("library/event/project"))
+        self.assertIn("%20", root.find("library").get("location"))
+        self.assertTrue(root.find("library").get("location").endswith("/"))
 
     def test_reverse_lanes(self):
         plan = self.plan
@@ -178,6 +195,13 @@ class SyncScenario(unittest.TestCase):
             rows = list(csv.DictReader(fh))
         self.assertEqual(len(rows), 11)
         self.assertEqual(next(x for x in rows if x["file"] == "R0002.MP4")["status"], "flagged")
+        written = out.read_text(encoding="utf-8")
+        self.assertIn("<library ", written)
+        self.assertIn('location="file:///', written)
+        self.assertIn("%20", written)
+        self.assertNotIn("gig with spaces", written.split("location=", 1)[1].split('"', 2)[1])
+        experimental = (out.parent / "gig_multicam_experimental.fcpxml").read_text(encoding="utf-8")
+        self.assertIn("<library ", experimental)
 
     def test_override_file(self):
         ovf = self.tmp / "ov.json"
