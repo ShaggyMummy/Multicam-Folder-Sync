@@ -434,13 +434,14 @@ def _tc_digits(n0: int, start: int, nominal: int) -> str:
 def _burn_labels(chains: List[str], current: str, frame: mvlayout.FrameLayout, font: Optional[Path],
                  ref_frame: int, start_frames: int, fps, note: str) -> str:
     """Draw every layout item with the expressions compute_layout produced. Returns the last pad name."""
-    if font is None or not frame.labels:
+    items = list(frame.labels) + list(frame.tile_labels or [])
+    if font is None or not items:
         return current
     nominal = ms.nominal_fps(fps)
     digits = _tc_digits(ref_frame, start_frames, nominal)
     threshold = ref_frame - start_frames
     font_esc = escape_drawtext(str(font))
-    for i, label in enumerate(frame.labels):
+    for i, label in enumerate(items):
         color = _fontcolor(label.color)
         box = ":box=1:boxcolor=black@0.45:boxborderw=6" if label.box else ""
         common = (f"fontsize={label.font_size}:fontcolor={color}{box}:"
@@ -508,7 +509,6 @@ def build_multiview_graph(plan: ms.Plan, opt: MultiviewOptions, font: Optional[P
             inputs.append(clip.path)
         return index[key]
 
-    label_px = max(13, tile_h // 11)
     gap_px = max(16, tile_h // 8)
     tiles = []
     for slot in range(side * side):
@@ -550,18 +550,9 @@ def build_multiview_graph(plan: ms.Plan, opt: MultiviewOptions, font: Optional[P
             chains.append(f"{pads[0]}null[{ang}]")
         else:
             chains.append(f"{''.join(pads)}concat=n={len(pads)}:v=1:a=0[{ang}]")
-        tile = f"tile{slot}"
-        if font is not None:
-            label = f"{slot + 1}  {angle.name}"
-            chains.append(
-                f"[{ang}]" + _drawtext(
-                    font, label, fontsize=str(label_px), fontcolor="white",
-                    box="1", boxcolor="black@0.55", boxborderw="6", x="8", y="6",
-                ) + f"[{tile}]"
-            )
-        else:
-            chains.append(f"[{ang}]null[{tile}]")
-        tiles.append(f"[{tile}]")
+        # Names are drawn once on the finished frame, from the same tile labels as the preview.
+        chains.append(f"[{ang}]null[tile{slot}]")
+        tiles.append(f"[tile{slot}]")
 
     layout = "|".join(f"{(i % side) * tile_w}_{(i // side) * tile_h}" for i in range(side * side))
     chains.append(f"{''.join(tiles)}xstack=inputs={side * side}:layout={layout}:fill=black[grid]")
@@ -678,18 +669,11 @@ def render_layout_still(spec: mvlayout.LayoutSpec, output: Path, *, n_angles: in
         n_angles, spec, preview=preview, folder_name=folder_name, sample_tc=tc_start, angle_names=angle_names,
     )
     font, _note = resolve_font(spec.font_family)
-    names = list(angle_names or [])
     chains: List[str] = []
     tags: List[str] = []
     slots = frame.cols * frame.rows
     for i in range(slots):
         base = f"color=c=black:s={frame.tile_w}x{frame.tile_h}:r=24:d=0.08,format=yuv420p,setsar=1"
-        if font is not None and i < n_angles:
-            label = f"{i + 1}  {names[i]}" if i < len(names) else str(i + 1)
-            base += "," + _drawtext(
-                font, label, fontsize=str(max(12, frame.tile_h // 11)), fontcolor="white",
-                box="1", boxcolor="black@0.55", boxborderw="4", x="8", y="6",
-            )
         if font is not None:
             base += ",drawbox=x=1:y=1:w=iw-2:h=ih-2:color=white@0.35:t=1"
         chains.append(f"{base}[t{i}]")

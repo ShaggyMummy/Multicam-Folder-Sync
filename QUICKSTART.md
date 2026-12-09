@@ -65,8 +65,9 @@ Read the summary first:
 - a screenshot of Resolve's import dialog or error, or of the multicam angles list,
 - what you expected vs. what happened (e.g. "angle 3 and 4 swapped", "angle 5 is 2 s late"),
 - your `ffprobe -hide_banner <one clip from each camera>` output (frame rate, audio, timecode),
-- optionally the experimental file: re-run with `--experimental-multicam` and try importing
-  `*_multicam_experimental.fcpxml` (if it imports straight as a multicam clip, tell me).
+- The direct multicam file is verified. `--multicam-clip` (or the older `--experimental-multicam`) writes
+  `*_multicam_experimental.fcpxml`, which imported in Resolve 18.6 Studio on macOS Monterey.
+  The stacked `*.fcpxml` is still the main file.
 
 Quick fixes: clip left out because it's quiet or partly overlapping -> `--min-psr 6` or a manual position (see README
 "Overrides"). Wrong frame rate -> `--fps 29.97`.

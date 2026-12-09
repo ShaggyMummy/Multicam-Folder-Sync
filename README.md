@@ -8,7 +8,7 @@ sync itself and writes an FCPXML 1.8 timeline; Resolve's own *Convert Compound C
 Built for live-production shoots: 6 or 9 cameras, each recording one or many files (Zoom Q2n-4K, Canon HF R800, Panasonic GH4,
 Blackmagic ATEM ISO). Your media is only read.
 
-Status: **0.5.0**. The sync math is still the 0.2 engine. 0.5 fills the empty stretches of each angle with SMPTE bars so a converted multicam shows bars instead of a hole. See "Unverified".
+Status: **0.6.0**. The sync math is still the 0.2 engine. 0.5 fills empty angle stretches with SMPTE bars. 0.6 can reopen a timeline and rewrite it without syncing again, and it can write a Multicam-Preview timeline that matches the multiview grid. The stacked timeline stays the default. The direct multicam clip is verified in Resolve 18.6 Studio. See "Unverified".
 
 ## Setup
 
@@ -61,12 +61,16 @@ The window does the same job. From the repo folder: `python3 gui.py`. On Linux, 
 | `gig.fcpxml` | the timeline: one video track per angle, audio kept on each clip |
 | `gig_sync_report.csv` | per clip: angle, status, position, timeline offset (s and frames), confidence (PSR), probes ok, drift, method, notes |
 | `gig_sync_report.txt` | the same as a readable summary, with the angle map and grid |
-| `gig_multicam_experimental.fcpxml` | only with `--experimental-multicam`; see below |
+| `gig.mcsync.json` | the sync plan, so the timeline can be revised without syncing again |
+| `gig_multicam_experimental.fcpxml` | only with `--multicam-clip` (or the older `--experimental-multicam`). A real multicam clip. Verified in Resolve 18.6 Studio on macOS Monterey. The stacked file is still the main one |
+| `gig_multicam_preview.fcpxml` | only with `--preview-timeline`. An editable grid in its own file, plus a transparent PNG overlay |
 
 Options (all optional): `--fps 29.97` force the timeline rate (default: from the reference clip; 23.976/24/25/29.97/30/50/59.94/60
 supported); `--overrides FILE` manual positions; `--ref-placement auto|timecode|creation|sequential`; `--min-psr 8`; `--low-conf-psr 12`; `--probe-spacing 300`; `--no-order-check`; `--debug-probes`;
-`--probe-seconds 30`; `--min-overlap 3`; `--rate 4000`; `--reverse-lanes`; `--dtd FCPXMLv1_8.dtd` (validate the output, using
-xmllint or lxml); `--cache-dir`/`--no-cache`; `--jobs N`.
+`--probe-seconds 30`; `--min-overlap 3`; `--rate 4000`; `--reverse-lanes` / `--no-reverse-lanes`; `--dtd FCPXMLv1_8.dtd` (validate the output, using
+xmllint or lxml); `--cache-dir`/`--no-cache`; `--jobs N`; `--multicam-clip` (alias `--experimental-multicam`);
+`--preview-timeline`; `--revise file.fcpxml` (rewrite without syncing; a gig folder on that command relinks moved media);
+`--revise-in-place`; `--name`.
 
 ## Resolve 18.6 steps (exact)
 
@@ -135,12 +139,42 @@ the timeline rate.
 - Choose the gig folder with Browse, or drop the folder on the window. An output path is optional; the default is `<gig folder>/<gig name>.fcpxml`.
 - The angle map is the 3×3 or 4×4 grid Resolve's multicam viewer uses, reading order, with each folder's name and clip count. Click a tile to make it the reference.
 - The window opens under 900 px tall so it fits a 1080p display, and it still resizes. Sync settings sit beside the angle grid. The header, date, and timecode live on the **Multiview** tab.
-- The settings are the CLI options you actually change: fps override, minimum PSR, low-confidence PSR, probe spacing, order check, reverse lanes, the experimental multicam file, an overrides file, the debug probe log, and the audio cache.
+- The angle grid and the settings are the same height. Tiles grow to fill the grid and stay a short, wide shape.
+- The settings are the CLI options you actually change: fps override, minimum PSR, low-confidence PSR, probe spacing, order check, reverse lanes, Multicam clip (direct), Multicam-Preview timeline, an overrides file, the debug probe log, and the audio cache.
+- **Open timeline…** loads a file this tool wrote. **Write revision** saves a new `*_revN.fcpxml` without running audio sync. **Re-sync selected** syncs one clip again, or the flagged clips if nothing is selected.
 - **Dry run** and **Sync & write** run on a worker thread, with a progress bar, a live log, and **Cancel**.
 - The results table is one row per clip: angle, file, status (OK green, LOW amber, FLAG red), timeline position as timecode, PSR, slices that agreed, drift, and notes. "Show only LOW and flagged" hides the OK rows.
 - Select a flagged or LOW row and **Write override for selected…** to store a manual position (seconds on the reference timeline) or an exclusion in the overrides file. The next sync picks that file up.
 - **Open output folder** and **Open report** use the system file manager. The last folder and the settings are remembered in `~/.config/multicam-folder-sync/gui.json`.
 - Paths with spaces and non-ASCII names are fine; nothing is passed through a shell.
+
+## Revising a timeline
+
+`python3 multicam_sync.py --revise gig.fcpxml`
+
+Reads the sync plan and writes `gig_rev2.fcpxml` (then `gig_rev3`, and so on) without running audio sync. `--revise-in-place` overwrites the file you named. `--output` picks the path.
+
+The plan is stored in `gig.mcsync.json` next to the FCPXML: placements, paths, frame rate, PSR, settings, and the tool version. The FCPXML also carries a hash of that plan in the sequence metadata, after the spine, which keeps the file valid. A file from 0.2–0.5 has no sidecar. The clips are read out of the FCPXML, PSR is unknown, and positions are timeline seconds (the earliest clip is 0), not the reference-zero seconds an overrides file uses. The results table shows those rows as **loaded**.
+
+Pass a gig folder to relink media that moved: `python3 multicam_sync.py --revise gig.fcpxml /new/gig`. Folders match by name and files by name.
+
+A flag you type replaces the saved setting. A flag you leave out stays as it was, so a revise does not turn bars on or reverse the lanes unless you ask. `--multicam-clip`, `--preview-timeline`, `--reverse-lanes`, `--no-reverse-lanes`, `--fill-bars`, `--no-fill-bars`, `--bars-mode`, `--ref`, and `--overrides` work that way.
+
+## Multicam clip (direct)
+
+`--multicam-clip` also writes `gig_multicam_experimental.fcpxml` (the filename is unchanged so older notes still find it). `--experimental-multicam` is the same flag. Joshua confirmed this file imports and plays in Resolve 18.6 Studio on macOS Monterey. The stacked timeline is still the default and the main file. You still import that one, duplicate it, and run Convert Compound Clips (Timelines) to Multicam Clips when you want the usual route.
+
+## Multicam-Preview timeline
+
+`--preview-timeline`, or the checkbox **Also write Multicam-Preview timeline**, writes `gig_multicam_preview.fcpxml` and `gig_multicam_preview.png`. It is a second file on purpose. Resolve 18.6 imports one timeline per Import Timeline pass; a file with several projects only offers them in a menu, and older builds offered just the last one. A separate file leaves the stacked timeline you already import alone.
+
+The sequence is the multiview frame (1920×1160 with the shipped preset, or whatever header and footer you set), at the timeline frame rate. Each angle is its own lane with the same sync as the main timeline, scaled onto its tile with `adjust-transform`. Position is a percentage of the frame height (100 is the full height), origin at the center, positive Y up. Resolve multiplies an imported position by the clip's conform-fit fraction, so the file pre-divides by that fraction. Scale is a multiplier on the fitted picture, which puts a 16:9 camera on the 16:9 tile from the same layout the Multiview tab draws.
+
+Empty stretches follow the bars option. Audio is the reference angle only. Other angles are set to -96 dB, because Resolve 18.6 does not reliably mute a plain asset-clip with `srcEnable="video"` alone.
+
+Camera names are not burned into the video. The PNG is the full frame, transparent over the grid, with the header and footer and the tile names. A tile name is the folder name with the leading number removed: `05 GH2 Center` becomes `GH2 Center`, including separators like `05_`, `05-`, and `05.`. The same names are the default on the ffmpeg multiview. The old `1  Folder name` label is the **Number and name** choice on the Multiview tab, off by default. Tile labels there are a checkbox, with font size (0 is automatic), position in the tile, and a box.
+
+Timecode is not in the PNG. The preview file includes a static FCP title at the timecode item as a placement guide. It does not count. If Resolve shows it as a missing title, delete it. The running counter is your Movable Timecode Fusion title (Text+, clip-relative). The sync report prints Position X/Y (center, 0–1, Y up), Size as a fraction of the frame height, Font, Prefix, and Start TC. Start TC is the timecode at frame 0, so `00:00:00:00` lands on the reference angle's first frame. Pre-roll is a negative Start TC, for example `-00:00:12:05`.
 
 ## Multiview render
 
@@ -218,6 +252,10 @@ Empty stretches of every angle — before the first clip, between clips, and aft
 
 The window is shorter: sync settings sit beside the angle grid, and the burn layout is on its own tab, so the default window fits a 1080p display. The multiview is a 16:9 tile grid plus a header band. The shipped preset puts the studio name on the left, the date in the middle, and a bare timecode on the right. Every one of those is editable, including an optional prefix in front of the digits. The preview and ffmpeg share one layout function.
 
+## Verified in Resolve 18.6 Studio
+
+The Multicam clip (direct) file imports and plays on macOS Monterey. Joshua confirmed that. The stacked timeline is still the one to use for the usual duplicate-and-convert route.
+
 ## Unverified: Joshua to check in Resolve 18.6 Studio
 
 1. The FCPXML imports without the "library" error (it validates against Apple's FCPXML 1.8 DTD, and the event is now inside `<library>`; Resolve is the real test).
@@ -226,11 +264,10 @@ The window is shorter: sync settings sit beside the angle grid, and the burn lay
 4. Audio on each angle survives the conversion; the multicam clip's audio source is what you expect.
 5. Connected lanes with gaps import cleanly (the structure is: angle 1 on the spine with gaps, other angles connected to it).
 6. Container timecode starts (Zoom/Blackmagic files) are handled by Resolve as written in the asset `start`.
-7. Optional: whether `*_multicam_experimental.fcpxml` (a real mc-clip) imports as a multicam clip directly. Experimental; the
-   stacked timeline is the supported route.
-8. Real-world confidence: PSR numbers on real room-mic audio (the test audio is synthetic, so real scores will be lower).
-9. The multiview: labels readable, NO INPUT in the gaps, reference audio in the right place, and the burned timecode at the first frame of the reference's first file (negative during pre-roll).
-10. Send to Resolve, with Studio open and a project current. The free version has no scripting module; the button should stay disabled there.
+7. Real-world confidence: PSR numbers on real room-mic audio (the test audio is synthetic, so real scores will be lower).
+8. The multiview: labels readable (folder name without the leading number), NO INPUT in the gaps, reference audio in the right place, and the burned timecode at the first frame of the reference's first file (negative during pre-roll).
+9. Send to Resolve, with Studio open and a project current. The free version has no scripting module; the button should stay disabled there.
+10. Multicam-Preview: import `*_multicam_preview.fcpxml` on its own. Tiles should sit on the same grid as the Multiview tab, the overlay names should be readable, and only the reference angle should be heard. The static title is only a guide. The report's Position X/Y, Size, and Start TC are what the Movable Timecode Fusion title needs.
 
 ## Tests
 

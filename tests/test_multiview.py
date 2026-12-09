@@ -115,7 +115,15 @@ class EscapeAndTimecode(unittest.TestCase):
         self.assertNotIn("REC TC", graph.graph)
         self.assertIn("NO INPUT", graph.graph)
         self.assertIn("xstack=inputs=9", graph.graph)
-        self.assertIn("1  1 Left", graph.graph.replace("\\", ""))
+        flat = graph.graph.replace("\\", "")
+        self.assertIn("Left", flat)
+        self.assertNotIn("1  1 Left", flat)
+        numbered = multiview.mvlayout.default_spec()
+        numbered.tile_label.numbered = True
+        numbered_graph = multiview.build_multiview_graph(
+            plan, multiview.MultiviewOptions(preview=True, layout=numbered, timecode=True),
+        )
+        self.assertIn("1  1 Left", numbered_graph.graph.replace("\\", ""))
         self.assertIn("[vout]", graph.graph)
         self.assertIn("[aout]", graph.graph)
         # The minus sign is enabled for the pre-roll and the expression uses the reference frame.

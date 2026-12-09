@@ -13,6 +13,7 @@ Paths are pathlib.Path the whole way, so spaces and non-ASCII names stay intact.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import tempfile
@@ -24,14 +25,15 @@ from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
-    QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QSplitter,
+    QFormLayout, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
+    QMainWindow, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
     QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QColorDialog,
 )
 
 import multicam_sync as ms
 import mvlayout
 import resolve_send
+import revise
 from multiview import MultiviewOptions, render_layout_still
 
 HERE = Path(__file__).resolve().parent
@@ -80,18 +82,11 @@ class LayoutPreview(QWidget):
         if frame.footer_h:
             y = frame.height - frame.footer_h
             painter.drawLine(0, y, frame.width, y)
-        for i, rect in enumerate(frame.tiles):
+        for rect in frame.tiles:
             painter.fillRect(rect.x, rect.y, rect.w, rect.h, QColor("#2a2a2a"))
             painter.setPen(QColor("#666666"))
             painter.drawRect(rect.x, rect.y, rect.w - 1, rect.h - 1)
-            if i < len(self.names):
-                font = QFont(frame.font_family or "DejaVu Sans")
-                font.setPixelSize(max(11, rect.h // 12))
-                painter.setFont(font)
-                painter.setPen(Qt.white)
-                fm = QFontMetrics(font)
-                painter.drawText(rect.x + 8, rect.y + 6 + fm.ascent(), f"{i + 1}  {self.names[i]}")
-        for label in frame.labels:
+        for label in list(frame.labels) + list(getattr(frame, "tile_labels", None) or []):
             family = label.font_family or frame.font_family or "DejaVu Sans"
             font = QFont(family)
             font.setPixelSize(max(8, label.font_size))
@@ -131,6 +126,58 @@ def save_settings(path: Path, data: dict) -> None:
         pass
 
 
+class AngleGrid(QWidget):
+    """Angle tiles that grow with the panel and keep a short, wide shape."""
+
+    def __init__(self, on_click):
+        super().__init__()
+        self.on_click = on_click
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumHeight(120)
+        self.tiles = []
+        self.cols = 3
+        self.slots = 9
+        for i in range(16):
+            btn = QPushButton(str(i + 1), self)
+            btn.clicked.connect(lambda checked=False, n=i: self.on_click(n))
+            self.tiles.append(btn)
+        self._place()
+
+    def set_shape(self, cols: int, slots: int) -> None:
+        self.cols = max(1, cols)
+        self.slots = max(1, slots)
+        self._place()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._place()
+
+    def _place(self) -> None:
+        cols = self.cols
+        rows = max(1, math.ceil(self.slots / cols))
+        gap = 4
+        avail_w = max(1, self.width())
+        avail_h = max(1, self.height())
+        tw = (avail_w - gap * (cols - 1)) / cols
+        th = tw / 1.5
+        if th * rows + gap * (rows - 1) > avail_h:
+            th = (avail_h - gap * (rows - 1)) / rows
+            tw = th * 1.5
+        grid_w = tw * cols + gap * (cols - 1)
+        grid_h = th * rows + gap * (rows - 1)
+        x0 = max(0.0, (avail_w - grid_w) / 2)
+        y0 = max(0.0, (avail_h - grid_h) / 2)
+        for i, btn in enumerate(self.tiles):
+            if i >= self.slots:
+                btn.hide()
+                continue
+            r, c = divmod(i, cols)
+            btn.setGeometry(
+                int(x0 + c * (tw + gap)), int(y0 + r * (th + gap)), max(1, int(tw)), max(1, int(th)),
+            )
+            btn.show()
+
+
 class SyncWorker(QThread):
     """Runs run_sync off the UI thread. Signals are the only way back to widgets."""
 
@@ -139,7 +186,8 @@ class SyncWorker(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, root, opts, output, dry_run, experimental, debug, multiview, fill_bars=True, bars_mode="clip"):
+    def __init__(self, root, opts, output, dry_run, experimental, debug, multiview, fill_bars=True, bars_mode="clip",
+                 preview_timeline=False, plan=None, preview_layout=None, tc_start="00:00:00:00"):
         super().__init__()
         self.root = root
         self.opts = opts
@@ -150,6 +198,10 @@ class SyncWorker(QThread):
         self.multiview = multiview
         self.fill_bars = fill_bars
         self.bars_mode = bars_mode
+        self.preview_timeline = preview_timeline
+        self.plan = plan
+        self.preview_layout = preview_layout
+        self.tc_start = tc_start
         self._cancel = threading.Event()
 
     def request_cancel(self) -> None:
@@ -160,18 +212,56 @@ class SyncWorker(QThread):
             def progress(message, fraction=None):
                 self.progressed.emit(message, -1.0 if fraction is None else float(fraction))
 
-            result = ms.run_sync(
-                self.root, self.opts, output=self.output, dry_run=self.dry_run,
-                experimental=self.experimental, debug_probes=self.debug, multiview=self.multiview,
-                fill_bars=self.fill_bars, bars_mode=self.bars_mode,
+            common = dict(
+                output=self.output, dry_run=self.dry_run, experimental=self.experimental,
+                debug_probes=self.debug, multiview=self.multiview, fill_bars=self.fill_bars,
+                bars_mode=self.bars_mode, preview_timeline=self.preview_timeline,
+                preview_layout=self.preview_layout, tc_start=self.tc_start,
                 progress=progress, cancel=self._cancel,
             )
+            if self.plan is not None:
+                result = ms.publish_plan(self.plan, **common)
+            else:
+                result = ms.run_sync(self.root, self.opts, **common)
             self.succeeded.emit(result)
         except ms.Cancelled:
             self.cancelled.emit()
         except ms.ToolError as exc:
             self.failed.emit(str(exc))
         except Exception as exc:  # unexpected; show it instead of dying silently
+            self.failed.emit(f"{type(exc).__name__}: {exc}")
+
+
+class ResyncWorker(QThread):
+    """A fresh audio sync, used to replace selected clips on a loaded timeline."""
+
+    progressed = Signal(str, float)
+    succeeded = Signal(object)
+    failed = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, root, opts):
+        super().__init__()
+        self.root = root
+        self.opts = opts
+        self._cancel = threading.Event()
+
+    def request_cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            def progress(message, fraction=None):
+                self.progressed.emit(message, -1.0 if fraction is None else float(fraction))
+
+            plan = ms.analyze(self.root, self.opts, progress=progress, cancel=self._cancel)
+            ms._release_audio(plan)
+            self.succeeded.emit(plan)
+        except ms.Cancelled:
+            self.cancelled.emit()
+        except ms.ToolError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:
             self.failed.emit(f"{type(exc).__name__}: {exc}")
 
 
@@ -229,6 +319,8 @@ class MainWindow(QMainWindow):
         self.saved = load_settings(self.settings_path)
         self.angles: list = []
         self.ref_number: int | None = None
+        self.revision_plan = None
+        self.revision_source = None
         self.output_touched = False
         self.worker: SyncWorker | None = None
         self.resolve_worker: ResolveWorker | None = None
@@ -289,7 +381,8 @@ class MainWindow(QMainWindow):
         split.addWidget(lower)
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
-        split.setSizes([280, 520])
+        top = self.settings_box.sizeHint().height() + 36
+        split.setSizes([max(320, min(top, 500)), 300])
         root.addWidget(split, 1)
         self._lower_layout = lower_layout
 
@@ -312,7 +405,16 @@ class MainWindow(QMainWindow):
         self.override_btn = QPushButton("Write override for selected…")
         self.override_btn.clicked.connect(self._write_override)
         self.override_btn.setEnabled(False)
+        self.open_timeline_btn = QPushButton("Open timeline…")
+        self.open_timeline_btn.setToolTip("Load a timeline this tool wrote and change it without syncing again.")
+        self.open_timeline_btn.clicked.connect(self._open_timeline)
+        self.resync_btn = QPushButton("Re-sync selected")
+        self.resync_btn.setToolTip("Run audio sync again for the selected clip, or for flagged clips if none is selected.")
+        self.resync_btn.clicked.connect(self._resync_selected)
+        self.resync_btn.setEnabled(False)
         results_bar.addWidget(self.issues_only)
+        results_bar.addWidget(self.open_timeline_btn)
+        results_bar.addWidget(self.resync_btn)
         results_bar.addStretch(1)
         results_bar.addWidget(self.override_btn)
         lower_layout.addLayout(results_bar)
@@ -334,30 +436,31 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(page)
         row.setContentsMargins(4, 4, 4, 4)
         row.setSpacing(8)
-        row.addWidget(self._build_grid(), 3, Qt.AlignTop)
-        row.addWidget(self._build_settings(), 2, Qt.AlignTop)
+        self.angles_box = self._build_grid()
+        self.settings_box = self._build_settings()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setWidget(self.settings_box)
+        scroll.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
+        self.settings_scroll = scroll
+        row.addWidget(self.angles_box, 3)
+        row.addWidget(scroll, 2)
         return page
 
     def _build_grid(self) -> QWidget:
         box = QGroupBox("Angles")
+        box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         box.setToolTip("Click a tile to set the reference. Reading order matches Resolve’s multicam viewer. "
-                       "Drop the gig folder anywhere on the window.")
+                       "Drop the gig folder anywhere on the window. Tiles grow with this panel.")
         layout = QVBoxLayout(box)
         layout.setContentsMargins(6, 6, 6, 4)
         layout.setSpacing(4)
-        self.grid_host = QWidget()
-        self.grid = QGridLayout(self.grid_host)
-        self.grid.setSpacing(4)
-        self.tiles: list[QPushButton] = []
-        # 16 buttons cover a 4x4 viewer. A 3x3 gig hides the last seven.
-        for i in range(16):
-            btn = QPushButton(f"{i + 1}")
-            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-            btn.setFixedHeight(44)
-            btn.clicked.connect(lambda checked=False, n=i: self._pick_ref(n))
-            self.tiles.append(btn)
-            self.grid.addWidget(btn, i // 4, i % 4)
-        layout.addWidget(self.grid_host)
+        self.angle_grid = AngleGrid(self._pick_ref)
+        self.tiles = self.angle_grid.tiles
+        self.grid_host = self.angle_grid
+        layout.addWidget(self.angle_grid, 1)
         self.grid_caption = QLabel("No gig folder yet.")
         layout.addWidget(self.grid_caption)
         return box
@@ -379,11 +482,21 @@ class MainWindow(QMainWindow):
         self.order_check = QCheckBox("Keep each camera in file order")
         self.order_check.setChecked(True)
         self.reverse = QCheckBox("Reverse lane order (angle 1 on the top track)")
-        self.experimental = QCheckBox("Also write the experimental multicam FCPXML")
+        self.experimental = QCheckBox("Also write a Multicam clip (direct)")
+        self.experimental.setToolTip(
+            "A second FCPXML with a real multicam clip. Verified in DaVinci Resolve 18.6 Studio "
+            "on macOS Monterey. The stacked timeline is still the main file. "
+            "The extra file is named *_multicam_experimental.fcpxml."
+        )
+        self.preview_timeline = QCheckBox("Also write Multicam-Preview timeline")
+        self.preview_timeline.setToolTip(
+            "A second timeline, in its own FCPXML, that lays the angles out like the Multiview tab. "
+            "Editable in Resolve. The stacked timeline is still the main file."
+        )
         self.debug = QCheckBox("Write the debug probe log")
         self.cache = QCheckBox("Cache extracted audio")
         self.cache.setChecked(True)
-        for w in (self.order_check, self.reverse, self.experimental, self.debug, self.cache):
+        for w in (self.order_check, self.reverse, self.experimental, self.preview_timeline, self.debug, self.cache):
             form.addRow(w)
         self.overrides = QLineEdit()
         self.overrides.setPlaceholderText("Optional JSON or CSV of manual positions")
@@ -461,6 +574,33 @@ class MainWindow(QMainWindow):
         font_row.addWidget(QLabel("Font"))
         font_row.addWidget(self.font_combo, 1)
         side.addLayout(font_row)
+        tiles = QHBoxLayout()
+        self.tile_labels = QCheckBox("Tile labels")
+        self.tile_labels.setChecked(True)
+        self.tile_labels.setToolTip("Folder name with the leading number removed. Shown on the preview and on the overlay.")
+        self.tile_style = QComboBox()
+        self.tile_style.addItem("Name", False)
+        self.tile_style.addItem("Number and name", True)
+        self.tile_size = QSpinBox()
+        self.tile_size.setRange(0, 80)
+        self.tile_size.setSpecialValueText("auto")
+        self.tile_vpos = QComboBox()
+        self.tile_vpos.addItems(["top", "middle", "bottom"])
+        self.tile_align = QComboBox()
+        self.tile_align.addItems(["left", "center", "right"])
+        self.tile_box = QCheckBox("Box")
+        self.tile_box.setChecked(True)
+        for w in (self.tile_labels, self.tile_style, self.tile_size, self.tile_vpos, self.tile_align, self.tile_box):
+            signal = w.currentTextChanged if isinstance(w, QComboBox) else (
+                w.valueChanged if isinstance(w, QSpinBox) else w.toggled)
+            signal.connect(lambda *_a: self._apply_tile_style())
+        tiles.addWidget(self.tile_labels)
+        tiles.addWidget(self.tile_style)
+        tiles.addWidget(self.tile_size)
+        tiles.addWidget(self.tile_vpos)
+        tiles.addWidget(self.tile_align)
+        tiles.addWidget(self.tile_box)
+        side.addLayout(tiles)
 
         self.item_list = QListWidget()
         self.item_list.setMaximumHeight(88)
@@ -600,6 +740,7 @@ class MainWindow(QMainWindow):
         self.order_check.setChecked(bool(s.get("order_check", True)))
         self.reverse.setChecked(bool(s.get("reverse", False)))
         self.experimental.setChecked(bool(s.get("experimental", False)))
+        self.preview_timeline.setChecked(bool(s.get("preview_timeline", False)))
         self.debug.setChecked(bool(s.get("debug", False)))
         self.cache.setChecked(bool(s.get("cache", True)))
         self.overrides.setText(s.get("overrides", ""))
@@ -634,6 +775,7 @@ class MainWindow(QMainWindow):
             "order_check": self.order_check.isChecked(),
             "reverse": self.reverse.isChecked(),
             "experimental": self.experimental.isChecked(),
+            "preview_timeline": self.preview_timeline.isChecked(),
             "debug": self.debug.isChecked(),
             "cache": self.cache.isChecked(),
             "overrides": self.overrides.text().strip(),
@@ -701,6 +843,14 @@ class MainWindow(QMainWindow):
         spec.header_ratio = self.header_pct.value() / 100.0
         spec.footer_ratio = self.footer_pct.value() / 100.0
         spec.font_family = self.font_combo.currentText() or "DejaVu Sans"
+        if hasattr(self, "tile_labels"):
+            style = spec.tile_label
+            style.enabled = self.tile_labels.isChecked()
+            style.numbered = bool(self.tile_style.currentData())
+            style.font_size = int(self.tile_size.value())
+            style.vpos = self.tile_vpos.currentText()
+            style.align = self.tile_align.currentText()
+            style.box = self.tile_box.isChecked()
         return spec
 
     def _apply_spec_to_form(self) -> None:
@@ -711,7 +861,20 @@ class MainWindow(QMainWindow):
             self.font_combo.insertItem(0, spec.font_family)
         if spec.font_family:
             self.font_combo.setCurrentText(spec.font_family)
+        style = spec.tile_label
+        self.tile_labels.setChecked(style.enabled)
+        self.tile_style.setCurrentIndex(1 if style.numbered else 0)
+        self.tile_size.setValue(int(style.font_size))
+        self.tile_vpos.setCurrentText(style.vpos if style.vpos in ("top", "middle", "bottom") else "top")
+        self.tile_align.setCurrentText(style.align if style.align in ("left", "center", "right") else "left")
+        self.tile_box.setChecked(style.box)
         self._reload_item_list()
+
+    def _apply_tile_style(self) -> None:
+        if getattr(self, "_loading_item", False):
+            return
+        self._current_spec()
+        self._refresh_preview()
 
     def _item_title(self, item: mvlayout.OverlayItem) -> str:
         if item.kind == "date":
@@ -884,7 +1047,16 @@ class MainWindow(QMainWindow):
         self.output_touched = False
         self._load_folder(path)
 
+    def _clear_revision(self) -> None:
+        self.revision_plan = None
+        self.revision_source = None
+        if getattr(self, "sync_btn", None) is not None:
+            self.sync_btn.setText("Sync && write")
+        if getattr(self, "resync_btn", None) is not None:
+            self.resync_btn.setEnabled(False)
+
     def _load_folder(self, path: Path, keep_ref=None) -> None:
+        self._clear_revision()
         self.angles = []
         self.ref_number = None
         try:
@@ -916,12 +1088,10 @@ class MainWindow(QMainWindow):
     def _show_grid(self, angles) -> None:
         cols = 4 if len(angles) > 9 else 3
         slots = cols * cols
+        self.angle_grid.set_shape(cols, slots)
         for i, btn in enumerate(self.tiles):
             if i >= slots:
-                btn.hide()
                 continue
-            btn.show()
-            self.grid.addWidget(btn, i // cols, i % cols)
             if i < len(angles):
                 a = angles[i]
                 btn.setEnabled(True)
@@ -988,6 +1158,9 @@ class MainWindow(QMainWindow):
         )
 
     def _start(self, dry: bool) -> None:
+        if self.revision_plan is not None:
+            self._start_revision(dry)
+            return
         folder_text = self.folder_edit.text().strip()
         if not folder_text:
             self._log("Choose a gig folder first.")
@@ -1015,6 +1188,9 @@ class MainWindow(QMainWindow):
             Path(folder_text), opts, output, dry, self.experimental.isChecked(),
             self.debug.isChecked(), self._multiview_options(dry),
             fill_bars=self.fill_bars.isChecked(), bars_mode=self.bars_mode.currentData() or "clip",
+            preview_timeline=self.preview_timeline.isChecked(),
+            preview_layout=self._current_spec() if self.preview_timeline.isChecked() else None,
+            tc_start=self.tc_start.text().strip() or "00:00:00:00",
         )
         self.worker.progressed.connect(self._on_progress)
         self.worker.succeeded.connect(self._on_success)
@@ -1022,9 +1198,149 @@ class MainWindow(QMainWindow):
         self.worker.cancelled.connect(self._on_cancel)
         self.worker.start()
 
+    def _start_revision(self, dry: bool) -> None:
+        output = Path(self.output_edit.text().strip()) if self.output_edit.text().strip() else None
+        if output is None and self.revision_source is not None:
+            output = revise.next_revision_path(self.revision_source)
+            self.output_edit.setText(str(output))
+        if output is None:
+            self._log("Set an output path for the revision.")
+            return
+        try:
+            if self.multiview.isChecked() and not dry:
+                ms.parse_timecode(self.tc_start.text().strip() or "00:00:00:00", Fraction(24))
+            plan = revise.plan_from_dict(revise.plan_to_dict(self.revision_plan))
+            plan.opts.reverse_lanes = self.reverse.isChecked()
+            if self.ref_number is not None:
+                plan.opts.ref = int(self.ref_number)
+            overrides = self.overrides.text().strip()
+            if overrides:
+                revise.apply_overrides(plan, ms.load_overrides(Path(overrides)))
+        except ms.ToolError as exc:
+            self._log(str(exc))
+            return
+        save_settings(self.settings_path, self.gather_settings())
+        self._set_busy(True)
+        self.progress.setValue(0)
+        self._log("Dry run of the revision…" if dry else f"Writing revision {output.name}…")
+        self.worker = SyncWorker(
+            plan.root, plan.opts, output, dry, self.experimental.isChecked(),
+            self.debug.isChecked(), self._multiview_options(dry),
+            fill_bars=self.fill_bars.isChecked(), bars_mode=self.bars_mode.currentData() or "clip",
+            preview_timeline=self.preview_timeline.isChecked(), plan=plan,
+            preview_layout=self._current_spec(),
+            tc_start=self.tc_start.text().strip() or "00:00:00:00",
+        )
+        self.worker.progressed.connect(self._on_progress)
+        self.worker.succeeded.connect(self._on_success)
+        self.worker.failed.connect(self._on_fail)
+        self.worker.cancelled.connect(self._on_cancel)
+        self.worker.start()
+
+    def _open_timeline(self) -> None:
+        path, _filt = QFileDialog.getOpenFileName(self, "Open existing timeline", str(Path.home()), "FCPXML (*.fcpxml)")
+        if not path:
+            return
+        try:
+            plan, notes = revise.load_timeline(Path(path))
+        except ms.ToolError as exc:
+            self._log(str(exc))
+            return
+        missing = revise.missing_media(plan)
+        if missing:
+            answer = QMessageBox.question(
+                self, "Relink media",
+                f"{len(missing)} clip(s) are not at the path saved in this timeline.\n\n"
+                "Choose the gig folder they moved to? Folders are matched by name, files by name.",
+            )
+            if answer == QMessageBox.Yes:
+                folder = QFileDialog.getExistingDirectory(self, "Gig folder")
+                if folder:
+                    revise.relink(plan, Path(folder))
+                    notes.append(f"Relinked under {folder}.")
+        self.revision_plan = plan
+        self.revision_source = Path(path)
+        self.folder_edit.blockSignals(True)
+        self.folder_edit.setText(str(plan.root))
+        self.folder_edit.blockSignals(False)
+        self.angles = plan.angles
+        self._show_grid(plan.angles)
+        ref = plan.opts.ref if any(a.number == plan.opts.ref for a in plan.angles) else plan.angles[0].number
+        self._select_ref(ref)
+        self.reverse.setChecked(bool(plan.opts.reverse_lanes))
+        self.fill_bars.setChecked(bool(getattr(plan, "fill_bars", False)))
+        mode = getattr(plan, "bars_mode", None) or "clip"
+        idx = self.bars_mode.findData(mode)
+        if idx >= 0:
+            self.bars_mode.setCurrentIndex(idx)
+        self.experimental.setChecked(bool(getattr(plan, "multicam_clip", False)))
+        self.preview_timeline.setChecked(bool(getattr(plan, "preview_timeline", False)))
+        self.output_touched = True
+        self.output_edit.setText(str(revise.next_revision_path(Path(path))))
+        self.sync_btn.setText("Write revision")
+        self.resync_btn.setEnabled(True)
+        self.show_rows(ms.clip_results(plan))
+        for note in notes:
+            self._log(note)
+        for warning in plan.warnings[:8]:
+            self._log(warning)
+        self._log(f"Loaded {Path(path).name}. Sync will not run again until you re-sync.")
+        self._refresh_preview()
+
+    def _resync_rels(self) -> set:
+        row = self._selected_row()
+        if row is not None:
+            return {row.rel}
+        rels = set()
+        for clip in self.revision_plan.clips:
+            label = ms.clip_status_label(clip)
+            if label in ("LOW", "FLAG", "SKIP", "loaded"):
+                rels.add(clip.rel)
+        return rels
+
+    def _resync_selected(self) -> None:
+        if self.revision_plan is None:
+            self._log("Open a timeline before re-syncing.")
+            return
+        rels = self._resync_rels()
+        if not rels:
+            self._log("Select a clip, or open a timeline that has flagged clips.")
+            return
+        whole = getattr(self.revision_plan, "recovered", "") == "fcpxml" or any(
+            c.method == "loaded" for c in self.revision_plan.clips
+        )
+        self._set_busy(True)
+        self._log("Re-syncing the whole timeline (this file has no sync sidecar)…" if whole
+                  else f"Re-syncing {len(rels)} clip(s)…")
+        self._resync_whole = whole
+        self._resync_rels = rels
+        self.worker = ResyncWorker(self.revision_plan.root, self._options())
+        self.worker.progressed.connect(self._on_progress)
+        self.worker.succeeded.connect(self._on_resync)
+        self.worker.failed.connect(self._on_fail)
+        self.worker.cancelled.connect(self._on_cancel)
+        self.worker.start()
+
+    def _on_resync(self, fresh) -> None:
+        self._set_busy(False)
+        if getattr(self, "_resync_whole", False):
+            self.revision_plan = fresh
+            self._log("Replaced the loaded plan with a new audio sync. Click Write revision to save it.")
+        else:
+            count = revise.merge_resync(self.revision_plan, fresh, self._resync_rels)
+            self._log(f"Updated {count} clip(s). The others stayed put. Click Write revision to save.")
+        self.angles = self.revision_plan.angles
+        self._show_grid(self.angles)
+        if self.ref_number is not None:
+            self._select_ref(self.ref_number)
+        self.show_rows(ms.clip_results(self.revision_plan))
+        self.resync_btn.setEnabled(True)
+
     def _set_busy(self, busy: bool) -> None:
         self.dry_btn.setEnabled(not busy)
         self.sync_btn.setEnabled(not busy)
+        self.open_timeline_btn.setEnabled(not busy)
+        self.resync_btn.setEnabled((not busy) and self.revision_plan is not None)
         self.cancel_btn.setEnabled(busy)
         self.resolve_btn.setEnabled((not busy) and resolve_send.resolve_module_dir() is not None)
 
@@ -1048,6 +1364,13 @@ class MainWindow(QMainWindow):
         wrote = result.fcpxml is not None
         self.open_folder_btn.setEnabled(wrote or result.probes_txt is not None)
         self.open_report_btn.setEnabled(result.report_txt is not None)
+        if self.revision_plan is not None and result.fcpxml is not None:
+            self.revision_plan = result.plan
+            self.revision_source = result.fcpxml
+            nxt = revise.next_revision_path(result.fcpxml)
+            self.output_edit.setText(str(nxt))
+            self.output_touched = True
+            self._log(f"Next revision will be {nxt.name}.")
         if result.dry_run:
             self._log("Dry run finished. Nothing was written." if not result.probes_txt
                       else f"Dry run finished. Probe log: {result.probes_txt}")
@@ -1070,7 +1393,7 @@ class MainWindow(QMainWindow):
         if self.issues_only.isChecked():
             rows = [r for r in rows if r.status in ("LOW", "FLAG", "SKIP")]
         self.table.setRowCount(len(rows))
-        colors = {"OK": "#1f7a3a", "LOW": "#8a6a00", "FLAG": "#9d2c2c", "SKIP": "#9d2c2c"}
+        colors = {"OK": "#1f7a3a", "LOW": "#8a6a00", "FLAG": "#9d2c2c", "SKIP": "#9d2c2c", "loaded": "#2c6e9b"}
         for r, row in enumerate(rows):
             slices_ = f"{row.probes_ok}/{row.probes_total}" if row.probes_total else ""
             drift = "" if row.drift_ms is None else f"{row.drift_ms:.0f} ms"

@@ -55,6 +55,25 @@ class OverlayItem:
 
 
 @dataclass
+class TileLabelStyle:
+    """The small name drawn on each camera tile. Authored at the 1920-wide size.
+
+    ``numbered`` is the old "1  Folder name" burn. The default is the folder name
+    with its leading number taken off.
+    """
+    enabled: bool = True
+    numbered: bool = False
+    font_size: int = 0              # 0 = a size chosen from the tile
+    font_family: str = ""
+    align: str = "left"             # left | center | right, inside the tile
+    vpos: str = "top"               # top | middle | bottom
+    inset_x: int = 8
+    inset_y: int = 6
+    box: bool = True
+    color: str = "#ffffff"
+
+
+@dataclass
 class LayoutSpec:
     """A saved look: band sizes plus the items drawn on them."""
     name: str = "Three Ribbon Studios"
@@ -63,6 +82,7 @@ class LayoutSpec:
     margin: int = 20                # inset from the frame edge, at 1920-wide
     font_family: str = "DejaVu Sans"
     items: List[OverlayItem] = field(default_factory=list)
+    tile_label: TileLabelStyle = field(default_factory=TileLabelStyle)
 
 
 def default_spec() -> LayoutSpec:
@@ -88,7 +108,34 @@ def spec_from_dict(data: dict) -> LayoutSpec:
     items = [OverlayItem(**{k: v for k, v in item.items() if k in OverlayItem.__dataclass_fields__})
              for item in data.get("items") or []]
     known = {k: data[k] for k in ("name", "header_ratio", "footer_ratio", "margin", "font_family") if k in data}
-    return LayoutSpec(items=items, **known)
+    raw = data.get("tile_label") or {}
+    tile = TileLabelStyle(**{k: raw[k] for k in TileLabelStyle.__dataclass_fields__ if k in raw})
+    return LayoutSpec(items=items, tile_label=tile, **known)
+
+
+_LEADING_NUMBER = re.compile(r"^\s*\d+[\s_\-.:]*\s*(.*)$")
+
+
+def strip_angle_name(name: str) -> str:
+    """Folder name without the leading angle number.
+
+    ``05 GH2 Center`` becomes ``GH2 Center``. A separator of space, underscore,
+    hyphen, dot, or colon is removed with the number (``05_``, ``05-``, ``05.``).
+    A name that is only a number is kept, so the tile is not blank.
+    """
+    text = (name or "").strip()
+    match = _LEADING_NUMBER.match(text)
+    if not match:
+        return text
+    rest = (match.group(1) or "").strip()
+    return rest or text
+
+
+def tile_label_text(name: str, index: int, style: TileLabelStyle) -> str:
+    """What a tile shows. ``index`` is 1-based and used only by the old numbered style."""
+    if style.numbered:
+        return f"{index}  {name}".strip()
+    return strip_angle_name(name)
 
 
 def save_preset(path: Path, spec: LayoutSpec) -> None:
@@ -188,6 +235,7 @@ class FrameLayout:
     margin: int
     tiles: List[Rect]          # absolute, so y already includes the header
     labels: List[PlacedLabel]
+    tile_labels: List[PlacedLabel]
     font_family: str
 
 
@@ -271,8 +319,38 @@ def compute_layout(n_angles: int, spec: LayoutSpec, *, preview: bool = False, fo
                 font_size=size, color=item.color or "#ffffff", box=bool(item.box),
                 font_family=family,
             ))
+    style = spec.tile_label or TileLabelStyle()
+    tile_labels: List[PlacedLabel] = []
+    names = list(angle_names or [])
+    if style.enabled:
+        family = style.font_family or spec.font_family
+        inset_x = max(2, _scale(style.inset_x, width))
+        inset_y = max(2, _scale(style.inset_y, width))
+        for i, name in enumerate(names[:n_angles]):
+            text = tile_label_text(name, i + 1, style)
+            if not text:
+                continue
+            rect = tiles[i]
+            size = max(11, rect.h // 11) if not style.font_size else max(8, _scale(style.font_size, width))
+            if style.align == "right":
+                x_expr = f"{rect.x}+{rect.w}-text_w-{inset_x}"
+            elif style.align == "center":
+                x_expr = f"{rect.x}+({rect.w}-text_w)/2"
+            else:
+                x_expr = f"{rect.x}+{inset_x}"
+            if style.vpos == "bottom":
+                y_expr = f"{rect.y}+{rect.h}-text_h-{inset_y}"
+            elif style.vpos == "middle":
+                y_expr = f"{rect.y}+({rect.h}-text_h)/2"
+            else:
+                y_expr = f"{rect.y}+{inset_y}"
+            tile_labels.append(PlacedLabel(
+                kind="tile", text=text, display=text, zone="grid", align=style.align,
+                x_expr=x_expr, y_expr=y_expr, font_size=size, color=style.color or "#ffffff",
+                box=bool(style.box), font_family=family,
+            ))
     return FrameLayout(
         width=width, height=height, cols=cols, rows=rows, tile_w=tile_w, tile_h=tile_h,
         header_h=header_h, footer_h=footer_h, margin=margin, tiles=tiles, labels=labels,
-        font_family=spec.font_family,
+        tile_labels=tile_labels, font_family=spec.font_family,
     )

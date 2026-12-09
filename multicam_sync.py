@@ -5,8 +5,8 @@ Input : a parent folder holding numbered angle folders ("1 Q2n Left", "2 Center"
         angle number in the multicam: reading order across the multicam viewer grid (1 top-left, 2 top-middle, ...).
 Sync  : every clip of every other angle is placed on the reference angle's timeline by audio cross-correlation
         (ffmpeg -> mono 4 kHz -> numpy FFT, GCC-PHAT, block-wise so 1 h+ clips stay cheap in memory).
-Output: <name>.fcpxml (one video lane per angle; angle 1 on V1), <name>_sync_report.csv / .txt, and optionally an
-        experimental true multicam (mc-clip) FCPXML.  Source media is only ever read.
+Output: <name>.fcpxml (one video lane per angle; angle 1 on V1), <name>_sync_report.csv / .txt, and optionally a
+        direct multicam clip and a Multicam-Preview timeline.  Source media is only ever read.
 
 Requires Python 3.10+, numpy, and ffmpeg + ffprobe on PATH.  See README.md / QUICKSTART.md.
 """
@@ -38,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("ERROR: numpy is required.  Install it with:  python3 -m pip install numpy")
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mts", ".m2ts", ".mxf", ".mkv", ".avi", ".mpg", ".mpeg", ".mpeg4", ".ts"}
 MAX_RESOLVE_ANGLES = 16
@@ -1718,6 +1718,7 @@ def build_fcpxml(plan: Plan, name: str, bars=None) -> bytes:
                     _clip_el(spine_els[parent], clip, assets, seq_fmt, plan, child_off, lane)
                 else:
                     _filler_el(spine_els[parent], plan, seq_fmt, bars_ref, label, child_off, dur * fd, lane, bars)
+    _attach_sync_metadata(seq, plan)
     return _finish(root)
 
 
@@ -1726,9 +1727,26 @@ def bars_name(index: int, folder_name: str) -> str:
     return bars_clip_name(index, folder_name)
 
 
+def _attach_sync_metadata(seq: ET.Element, plan: Plan) -> None:
+    """Hash of the sidecar, after the spine. Omitted until a sidecar has been stamped, so older callers stay put."""
+    digest = getattr(plan, "mcsync_sha256", None)
+    if not digest:
+        return
+    meta = ET.SubElement(seq, "metadata")
+    for key, value in (
+        ("com.multicam-folder-sync.version", __version__),
+        ("com.multicam-folder-sync.sidecar", getattr(plan, "mcsync_sidecar", "") or ""),
+        ("com.multicam-folder-sync.sha256", digest),
+    ):
+        ET.SubElement(meta, "md", key=key, value=str(value), type="string")
+
+
 def build_multicam_fcpxml(plan: Plan, name: str, bars=None) -> bytes:
-    """EXPERIMENTAL: a real multicam (media/multicam with one mc-angle per folder) plus a one-clip project that
-    uses angle 1.  Resolve 18.6 may not import this as a multicam clip; the stacked timeline is the main output."""
+    """A real multicam (one mc-angle per folder) plus a one-clip project that uses angle 1.
+
+    Joshua confirmed this imports in Resolve 18.6 Studio on macOS Monterey. The stacked
+    timeline is still the main file. The extra file keeps the name ``*_multicam_experimental.fcpxml``.
+    """
     fd = 1 / plan.fps
     total = plan.duration_frames
     ids = _Ids()
@@ -1755,13 +1773,14 @@ def build_multicam_fcpxml(plan: Plan, name: str, bars=None) -> bytes:
                 ET.SubElement(el, "gap", name="Gap", offset=fmt_time(span.start * fd), start="0s",
                               duration=fmt_time(span.dur * fd))
     ev = ET.SubElement(lib, "event", name=name)
-    proj = ET.SubElement(ev, "project", name=f"{name} (multicam, experimental)")
+    proj = ET.SubElement(ev, "project", name=f"{name} (multicam clip)")
     seq = ET.SubElement(proj, "sequence", format=seq_fmt, duration=fmt_time(total * fd), tcStart="0s",
                         tcFormat=_tcf(plan), audioLayout="stereo", audioRate="48k")
     spine = ET.SubElement(seq, "spine")
     mcc = ET.SubElement(spine, "mc-clip", ref=mc_id, name=f"{name} Multicam", offset="0s", start="0s",
                         duration=fmt_time(total * fd))
     ET.SubElement(mcc, "mc-source", angleID=ang_id[plan.angles[0].number], srcEnable="all")
+    _attach_sync_metadata(seq, plan)
     return _finish(root)
 
 
@@ -1903,7 +1922,12 @@ def parse_timecode(text: str, fps: Fraction) -> int:
 
 
 def clip_status_label(c: Clip) -> str:
-    """OK, LOW, FLAG, or SKIP. LOW is placed but weak; FLAG is left out; SKIP could not be read."""
+    """OK, LOW, FLAG, SKIP, or loaded. LOW is placed but weak; FLAG is left out; SKIP could not be read.
+
+    ``loaded`` is a clip read back from an old FCPXML that had no sync sidecar, so its PSR is unknown.
+    """
+    if c.method == "loaded":
+        return "loaded"
     if c.status == "placed" and c.low_conf:
         return "LOW"
     if c.status == "placed":
@@ -2035,36 +2059,72 @@ def _rewrite_empty_angle_warnings(plan: Plan) -> None:
 def run_sync(root: Path, opts: Options, *, output: Optional[Path] = None, dry_run: bool = False,
              experimental: bool = False, dtd: Optional[Path] = None, debug_probes: bool = False,
              multiview=None, fill_bars: bool = False, bars_mode: str = "clip",
+             preview_timeline: bool = False, preview_layout=None, tc_start: str = "00:00:00:00",
              progress=log, cancel=None) -> RunResult:
-    """Analyse, and unless this is a dry run, write the FCPXML, the reports, and an optional multiview.
-
-    The files and the stdout summary match what the CLI has always written. `multiview` is a
-    multiview.MultiviewOptions or None.
-    """
+    """Analyse, then write. The stacked FCPXML is always the main file."""
     root = Path(root)
     plan = analyze(root, opts, progress=progress, cancel=cancel)
     _release_audio(plan)
-    name = output.stem if output else root.resolve().name
+    out = output or Path(f"{root.resolve().name}.fcpxml")
+    return publish_plan(
+        plan, output=out, dry_run=dry_run, experimental=experimental, dtd=dtd, debug_probes=debug_probes,
+        multiview=multiview, fill_bars=fill_bars, bars_mode=bars_mode, preview_timeline=preview_timeline,
+        preview_layout=preview_layout, tc_start=tc_start, progress=progress, cancel=cancel,
+    )
+
+
+def publish_plan(plan: Plan, *, output: Path, name: Optional[str] = None, dry_run: bool = False,
+                 experimental: bool = False, dtd: Optional[Path] = None, debug_probes: bool = False,
+                 multiview=None, fill_bars: bool = False, bars_mode: str = "clip",
+                 preview_timeline: bool = False, preview_layout=None, tc_start: str = "00:00:00:00",
+                 progress=log, cancel=None) -> RunResult:
+    """Write a plan that already exists. Used by a fresh sync and by --revise. Does not run audio sync."""
+    from revise import stamp_plan, write_sidecar
+    output = Path(output)
+    name = name or output.stem
+    plan.fill_bars = bool(fill_bars)
+    plan.bars_mode = bars_mode or "clip"
+    plan.multicam_clip = bool(experimental)
+    plan.preview_timeline = bool(preview_timeline)
+    if fill_bars:
+        _rewrite_empty_angle_warnings(plan)
+    elif any("SMPTE bars fill that lane" in w for w in plan.warnings):
+        plan.warnings = [
+            (w.split(";")[0] + "; its track will be empty, so Resolve may renumber the later angles.")
+            if "SMPTE bars fill that lane" in w else w
+            for w in plan.warnings
+        ]
     written: List[Path] = []
     fcpxml = report_txt = report_csv = probes_txt = mv_path = None
+    guide = ""
     if not dry_run:
-        out = output or Path(f"{root.resolve().name}.fcpxml")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        _emit_progress(progress, f"Writing {out.name}", 0.96)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        stamp_plan(plan, name)
+        _emit_progress(progress, f"Writing {output.name}", 0.96)
         bars = None
         if fill_bars:
             _emit_progress(progress, "Preparing SMPTE bars", 0.94)
-            bars, bars_path = _bars_for_plan(plan, out, bars_mode)
-            _rewrite_empty_angle_warnings(plan)
+            bars, bars_path = _bars_for_plan(plan, output, bars_mode)
             if bars_path is not None:
                 written.append(bars_path)
-        out.write_bytes(build_fcpxml(plan, name, bars=bars))
-        written.append(out)
-        fcpxml = out
+        output.write_bytes(build_fcpxml(plan, name, bars=bars))
+        written.append(output)
+        fcpxml = output
+        side = output.with_name(f"{name}.mcsync.json")
+        write_sidecar(side, plan)
+        written.append(side)
         if experimental:
-            mc = out.with_name(f"{out.stem}_multicam_experimental.fcpxml")
+            mc = output.with_name(f"{output.stem}_multicam_experimental.fcpxml")
             mc.write_bytes(build_multicam_fcpxml(plan, name, bars=bars))
             written.append(mc)
+        if preview_timeline:
+            from preview_timeline import write_preview
+            _emit_progress(progress, "Writing Multicam-Preview timeline", 0.97)
+            preview_path = output.with_name(f"{output.stem}_multicam_preview.fcpxml")
+            preview_files, guide = write_preview(
+                plan, preview_path, bars=bars, layout=preview_layout, tc_start=tc_start,
+            )
+            written.extend(preview_files)
         if dtd:
             for p in list(written):
                 if p.suffix.lower() != ".fcpxml":
@@ -2072,7 +2132,7 @@ def run_sync(root: Path, opts: Options, *, output: Optional[Path] = None, dry_ru
                 errs = validate_dtd(p, dtd)
                 if errs:
                     plan.warnings.append(f"DTD check of {p.name}: " + " | ".join(errs))
-        csv_path = out.with_name(f"{out.stem}_sync_report.csv")
+        csv_path = output.with_name(f"{output.stem}_sync_report.csv")
         rows_raw = report_rows(plan)
         with csv_path.open("w", newline="", encoding="utf-8") as fh:
             w = csv.DictWriter(fh, fieldnames=list(rows_raw[0].keys()))
@@ -2080,12 +2140,12 @@ def run_sync(root: Path, opts: Options, *, output: Optional[Path] = None, dry_ru
             w.writerows(rows_raw)
         written.append(csv_path)
         report_csv = csv_path
-        txt_path = out.with_name(f"{out.stem}_sync_report.txt")
+        txt_path = output.with_name(f"{output.stem}_sync_report.txt")
         written.append(txt_path)
         report_txt = txt_path
         txt_path.write_text(summary_text(plan, written), encoding="utf-8")
     if debug_probes:
-        dbg = (output or Path(f"{root.resolve().name}.fcpxml")).with_name(f"{name}_probes.txt")
+        dbg = output.with_name(f"{name}_probes.txt")
         dbg.parent.mkdir(parents=True, exist_ok=True)
         dbg.write_text("\n".join(plan.debug) + "\n", encoding="utf-8")
         written.append(dbg)
@@ -2112,6 +2172,10 @@ def run_sync(root: Path, opts: Options, *, output: Optional[Path] = None, dry_ru
     elif multiview is not None and dry_run:
         plan.warnings.append("multiview was not rendered because this is a dry run")
     summary = summary_text(plan, written, dry=dry_run)
+    if guide:
+        summary = summary + "\n" + guide + "\n"
+        if report_txt is not None:
+            report_txt.write_text(summary, encoding="utf-8")
     return RunResult(plan, written, summary, clip_results(plan), dry_run, fcpxml, report_txt, report_csv,
                      probes_txt, mv_path)
 
@@ -2123,8 +2187,13 @@ def build_parser() -> argparse.ArgumentParser:
         prog="multicam_sync.py", description="Sync numbered camera folders by audio and write an FCPXML timeline "
         "for DaVinci Resolve (stacked angles you convert to a multicam clip).",
         epilog="Example: python3 multicam_sync.py /path/to/gig --ref 5 -o gig.fcpxml")
-    ap.add_argument("root", type=Path, help="parent folder holding numbered angle folders (1 ..., 2 ..., ...)")
-    ap.add_argument("--ref", type=int, required=True, help="folder number of the reference angle (e.g. the center cam)")
+    ap.add_argument("root", nargs="?", type=Path,
+                    help="parent folder of the numbered angle folders. With --revise, this folder relinks media that moved.")
+    ap.add_argument("--ref", type=int, help="folder number of the reference angle (required for a new sync)")
+    ap.add_argument("--revise", type=Path, help="rewrite this FCPXML with new settings and do not run audio sync again")
+    ap.add_argument("--revise-in-place", action="store_true",
+                    help="with --revise, overwrite that file. The default is a new <name>_revN.fcpxml")
+    ap.add_argument("--name", help="timeline title. The default is the output file name")
     ap.add_argument("-o", "--output", type=Path, help="output .fcpxml (default: ./<root name>.fcpxml)")
     ap.add_argument("--dry-run", action="store_true", help="analyse and print the angle map, grid and sync results; write nothing")
     ap.add_argument("--fps", help="force the timeline frame rate (e.g. 29.97); default: detected from the reference")
@@ -2144,8 +2213,17 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--probe-seconds", type=float, default=30.0, help="length of the audio slices that are matched; default 30")
     ap.add_argument("--min-overlap", type=float, default=3.0, help="minimum seconds of overlap with the reference; default 3")
     ap.add_argument("--rate", type=int, default=4000, help="analysis sample rate in Hz; default 4000")
-    ap.add_argument("--reverse-lanes", action="store_true", help="put angle 1 on the TOP video track instead of V1")
-    ap.add_argument("--experimental-multicam", action="store_true", help="also write <name>_multicam_experimental.fcpxml")
+    ap.add_argument("--reverse-lanes", action=argparse.BooleanOptionalAction, default=False,
+                    help="put angle 1 on the TOP video track instead of V1. --no-reverse-lanes puts it back on V1. "
+                         "On --revise, leaving this out keeps the file's lane order.")
+    ap.add_argument("--multicam-clip", action=argparse.BooleanOptionalAction, default=False,
+                    help="also write a Multicam clip (direct) FCPXML. Verified in Resolve 18.6 Studio on macOS Monterey. "
+                         "The stacked timeline stays the main file. The extra file is named <name>_multicam_experimental.fcpxml.")
+    ap.add_argument("--experimental-multicam", action="store_true",
+                    help="alias of --multicam-clip, kept so older commands still work")
+    ap.add_argument("--preview-timeline", action=argparse.BooleanOptionalAction, default=False,
+                    help="also write <name>_multicam_preview.fcpxml, an editable grid matching the Multiview layout. "
+                         "The stacked timeline stays the main file. On --revise, leaving this out keeps the saved choice.")
     ap.add_argument("--dtd", type=Path, help="FCPXMLv1_8.dtd: validate the output with xmllint")
     ap.add_argument("--cache-dir", type=Path, default=Path.home() / ".cache" / "multicam-folder-sync",
                     help="where extracted audio is cached between runs (default ~/.cache/multicam-folder-sync)")
@@ -2181,8 +2259,9 @@ def _multiview_from_args(args):
     """Build MultiviewOptions from CLI flags, or None when --multiview was not given."""
     extras = bool(args.overlay_text or args.timecode or args.multiview_preview or args.multiview_output
                   or args.layout or args.header_pct is not None or args.footer_pct is not None or args.tc_prefix)
-    if extras and not args.multiview:
-        raise ToolError("--layout, --overlay-text, --timecode, --multiview-preview and --multiview-output require --multiview")
+    if extras and not args.multiview and not args.preview_timeline:
+        raise ToolError("--layout, --overlay-text, --timecode, --multiview-preview and --multiview-output "
+                        "require --multiview or --preview-timeline")
     if not args.multiview:
         return None
     from multiview import MultiviewOptions
@@ -2201,13 +2280,94 @@ def _multiview_from_args(args):
     )
 
 
+def _explicit_flags(argv: List[str]) -> set:
+    """Flags the user actually typed, so a revise does not apply argparse defaults."""
+    found = set()
+    for arg in argv:
+        if arg in ("--fill-bars", "--no-fill-bars"):
+            found.add("fill_bars")
+        elif arg in ("--reverse-lanes", "--no-reverse-lanes"):
+            found.add("reverse")
+        elif arg == "--ref" or arg.startswith("--ref="):
+            found.add("ref")
+        elif arg == "--bars-mode" or arg.startswith("--bars-mode="):
+            found.add("bars")
+        elif arg in ("--multicam-clip", "--no-multicam-clip", "--experimental-multicam"):
+            found.add("mc")
+        elif arg in ("--preview-timeline", "--no-preview-timeline"):
+            found.add("preview")
+        elif arg == "--overrides" or arg.startswith("--overrides="):
+            found.add("overrides")
+    return found
+
+
+def _layout_spec_from_args(args):
+    """The multiview layout, when the user asked for a preview timeline or passed layout flags."""
+    import mvlayout
+    spec = mvlayout.load_preset(args.layout) if args.layout else mvlayout.default_spec()
+    if args.header_pct is not None:
+        spec.header_ratio = args.header_pct / 100.0
+    if args.footer_pct is not None:
+        spec.footer_ratio = args.footer_pct / 100.0
+    if args.overlay_text:
+        for item in spec.items:
+            if item.kind == "text":
+                item.text = args.overlay_text
+                break
+    if args.tc_prefix:
+        for item in spec.items:
+            if item.kind == "timecode":
+                item.text = args.tc_prefix
+                break
+    return spec
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
     args = build_parser().parse_args(argv)
+    explicit = _explicit_flags(raw)
     try:
         if not (1000 <= args.rate <= 16000):
             raise ToolError("--rate must be between 1000 and 16000 Hz")
         if not (5 <= args.probe_seconds <= 100):
             raise ToolError("--probe-seconds must be between 5 and 100")
+        multicam = bool(args.multicam_clip or args.experimental_multicam)
+        if args.revise:
+            from revise import apply_overrides, load_timeline, next_revision_path
+            plan, notes = load_timeline(args.revise, relink_root=args.root)
+            for note in notes:
+                print(note)
+            if "reverse" in explicit:
+                plan.opts.reverse_lanes = bool(args.reverse_lanes)
+            if "ref" in explicit and args.ref is not None:
+                plan.opts.ref = args.ref
+            if "overrides" in explicit and args.overrides:
+                apply_overrides(plan, load_overrides(args.overrides))
+            fill = args.fill_bars if "fill_bars" in explicit else bool(getattr(plan, "fill_bars", True))
+            bars_mode = args.bars_mode if "bars" in explicit else (getattr(plan, "bars_mode", None) or "clip")
+            if "mc" not in explicit:
+                multicam = bool(getattr(plan, "multicam_clip", False))
+            preview = args.preview_timeline if "preview" in explicit else bool(getattr(plan, "preview_timeline", False))
+            if args.output:
+                out = args.output
+            elif args.revise_in_place:
+                out = Path(args.revise)
+            else:
+                out = next_revision_path(Path(args.revise))
+            name = args.name or out.stem
+            result = publish_plan(
+                plan, output=out, name=name, dry_run=args.dry_run, experimental=multicam, dtd=args.dtd,
+                debug_probes=args.debug_probes, multiview=_multiview_from_args(args), fill_bars=fill,
+                bars_mode=bars_mode, preview_timeline=preview,
+                preview_layout=_layout_spec_from_args(args) if preview else None,
+                tc_start=args.tc_start,
+            )
+            print(result.summary)
+            return 0
+        if args.root is None:
+            raise ToolError("Give the gig folder, or --revise an existing .fcpxml.")
+        if args.ref is None:
+            raise ToolError("--ref is required (the folder number of the reference angle).")
         opts = Options(ref=args.ref, fps=parse_fps_arg(args.fps) if args.fps else None, rate=args.rate,
                        probe_s=args.probe_seconds, probe_spacing_s=args.probe_spacing, min_psr=args.min_psr,
                        low_conf_psr=args.low_conf_psr, order_check=not args.no_order_check, debug=args.debug_probes,
@@ -2216,8 +2376,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                        cache_dir=None if args.no_cache else args.cache_dir, jobs=args.jobs,
                        reverse_lanes=args.reverse_lanes)
         result = run_sync(args.root, opts, output=args.output, dry_run=args.dry_run,
-                          experimental=args.experimental_multicam, dtd=args.dtd, debug_probes=args.debug_probes,
-                          multiview=_multiview_from_args(args), fill_bars=args.fill_bars, bars_mode=args.bars_mode)
+                          experimental=multicam, dtd=args.dtd, debug_probes=args.debug_probes,
+                          multiview=_multiview_from_args(args), fill_bars=args.fill_bars, bars_mode=args.bars_mode,
+                          preview_timeline=args.preview_timeline,
+                          preview_layout=_layout_spec_from_args(args) if args.preview_timeline else None,
+                          tc_start=args.tc_start)
         print(result.summary)
         if args.debug_probes and args.dry_run:
             print(f"Debug probe log written to {result.probes_txt}")
