@@ -8,7 +8,7 @@ sync itself and writes an FCPXML 1.8 timeline; Resolve's own *Convert Compound C
 Built for live-production shoots: 6 or 9 cameras, each recording one or many files (Zoom Q2n-4K, Canon HF R800, Panasonic GH4,
 Blackmagic ATEM ISO). Your media is only read.
 
-Status: **0.4.0**. The sync math is still the 0.2 engine. 0.3 added the window, the multiview, and the `<library>` wrapper Resolve 18.6 needs. 0.4 tightens the window and gives the multiview a header band with an editable layout. See "Unverified".
+Status: **0.5.0**. The sync math is still the 0.2 engine. 0.5 fills the empty stretches of each angle with SMPTE bars so a converted multicam shows bars instead of a hole. See "Unverified".
 
 ## Setup
 
@@ -180,6 +180,24 @@ seconds on the **reference timeline** as printed in the report (`position_s`; th
 {"3 Right/R0002.MP4": 70.0, "4 Canon/MVI_0003.MP4": {"exclude": true}}
 ```
 
+## SMPTE bars in empty stretches
+
+On by default in the window (checkbox **Fill empty stretches with SMPTE bars**) and on the command line. `--no-fill-bars` leaves the old gaps. `--fill-bars` turns them back on.
+
+Every angle lane is filled from the start of the timeline to the end: the hole before that angle's first clip, the holes between its clips, and the hole after its last clip. The bars are on that same lane, so Convert Compound Clips (Timelines) to Multicam Clips still maps folder 1 to angle 1, and an angle with no footage still occupies its slot. The filler clips are named `BARS - 04 GH2 Left`. They meet the real clips on a frame boundary and do not cover them.
+
+**clip (default).** ffmpeg writes one short SMPTE HD bars movie, about ten seconds, at the timeline size and frame rate, next to the FCPXML:
+
+```
+<output folder>/_multicam_sync/SMPTE_bars_1080p23976.mov
+```
+
+A longer gap repeats that file. It is ProRes 422 Proxy (`prores_ks`) when ffmpeg has that encoder, otherwise DNxHR LB. Both are intraframe and play in Resolve 18.6 on Monterey without a plugin. The audio is **silent stereo**, not the SMPTE 1 kHz tone, so a gap does not beep. The audio stream is there so the angle does not lose its audio patch on the bars stretches. The file is reused if you sync the same size and rate again.
+
+**generator (experimental).** `--bars-mode generator` does not write a movie. Each gap is an FCPXML `<video>` pointing at FCP's Color Bars Motion template (`~/Generators.localized/.../Color Bars.motn`). Resolve might map that to its own SMPTE generator, or the clip may come in offline. The ProRes file is the one to trust.
+
+The multiview movie is separate. Empty tiles stay black with **NO INPUT** unless you tick **Empty tiles: SMPTE bars** (or pass the gaps option in code). That does not change the timeline.
+
 ## Lane order, and why (UNVERIFIED until tested in Resolve)
 
 Angle 1 (folder 1) is written on the **primary storyline = V1**, angle 2 on lane 1 = V2, and so on up to the highest folder.
@@ -191,6 +209,10 @@ so the tool warns about it.
 ## What changed in 0.3
 
 The sync decisions are unchanged. The FCPXML now has a `<library>` element around the event, because Resolve 18.6 rejected the 0.2 file. The window, the multiview, and Send to Resolve are new. `--multiview` and the overlay / timecode flags are off unless you ask for them, so a plain sync command writes the same files as 0.2 (plus the library wrapper inside the FCPXML).
+
+## What changed in 0.5
+
+Empty stretches of every angle — before the first clip, between clips, and after the last clip — can be SMPTE bars. The default is a short ProRes 422 Proxy movie reused from `_multicam_sync/`. An experimental FCP generator mode is off unless you ask for it. The multiview still uses black and NO INPUT unless you opt in.
 
 ## What changed in 0.4
 
