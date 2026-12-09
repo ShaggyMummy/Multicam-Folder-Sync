@@ -15,23 +15,96 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import threading
 from fractions import Fraction
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout,
-    QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMessageBox, QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
-    QTextEdit, QVBoxLayout, QWidget, QDialog, QDialogButtonBox, QRadioButton,
-    QProgressBar, QSizePolicy,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
+    QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
+    QMainWindow, QMessageBox, QProgressBar, QPushButton, QSizePolicy, QSpinBox, QSplitter,
+    QTabWidget, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget, QColorDialog,
 )
 
 import multicam_sync as ms
+import mvlayout
 import resolve_send
-from multiview import MultiviewOptions
+from multiview import MultiviewOptions, render_layout_still
+
+HERE = Path(__file__).resolve().parent
+
+
+def install_bundled_font() -> None:
+    """Make the shipped DejaVu Sans available to the preview, even on a Mac that does not have it installed."""
+    bundled = HERE / "fonts" / "DejaVuSans.ttf"
+    if bundled.is_file():
+        QFontDatabase.addApplicationFont(str(bundled))
+
+
+class LayoutPreview(QWidget):
+    """A to-scale drawing of the output frame. Positions come from the same expressions ffmpeg uses."""
+
+    def __init__(self):
+        super().__init__()
+        self.frame = None
+        self.names: list = []
+        self.setMinimumSize(280, 180)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setAutoFillBackground(True)
+
+    def set_frame(self, frame, names) -> None:
+        self.frame = frame
+        self.names = list(names or [])
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#1a1a1a"))
+        frame = self.frame
+        if frame is None or frame.width <= 0 or frame.height <= 0:
+            painter.end()
+            return
+        avail = self.rect().adjusted(6, 6, -6, -6)
+        scale = min(avail.width() / frame.width, avail.height() / frame.height)
+        ox = avail.x() + (avail.width() - frame.width * scale) / 2
+        oy = avail.y() + (avail.height() - frame.height * scale) / 2
+        painter.translate(ox, oy)
+        painter.scale(scale, scale)
+        painter.fillRect(0, 0, frame.width, frame.height, Qt.black)
+        painter.setPen(QColor("#3a3a3a"))
+        if frame.header_h:
+            painter.drawLine(0, frame.header_h, frame.width, frame.header_h)
+        if frame.footer_h:
+            y = frame.height - frame.footer_h
+            painter.drawLine(0, y, frame.width, y)
+        for i, rect in enumerate(frame.tiles):
+            painter.fillRect(rect.x, rect.y, rect.w, rect.h, QColor("#2a2a2a"))
+            painter.setPen(QColor("#666666"))
+            painter.drawRect(rect.x, rect.y, rect.w - 1, rect.h - 1)
+            if i < len(self.names):
+                font = QFont(frame.font_family or "DejaVu Sans")
+                font.setPixelSize(max(11, rect.h // 12))
+                painter.setFont(font)
+                painter.setPen(Qt.white)
+                fm = QFontMetrics(font)
+                painter.drawText(rect.x + 8, rect.y + 6 + fm.ascent(), f"{i + 1}  {self.names[i]}")
+        for label in frame.labels:
+            family = label.font_family or frame.font_family or "DejaVu Sans"
+            font = QFont(family)
+            font.setPixelSize(max(8, label.font_size))
+            painter.setFont(font)
+            fm = QFontMetrics(font)
+            tw = fm.horizontalAdvance(label.display)
+            th = fm.height()
+            x, y = mvlayout.anchor_xy(label.x_expr, label.y_expr, width=frame.width, text_w=tw, text_h=th)
+            if label.box:
+                painter.fillRect(x - 4, y, tw + 8, th, QColor(0, 0, 0, 150))
+            painter.setPen(QColor(label.color or "#ffffff"))
+            painter.drawText(int(x), int(y) + fm.ascent(), label.display)
+        painter.end()
 
 HERE = Path(__file__).resolve().parent
 FPS_CHOICES = ["From reference", "23.976", "24", "25", "29.97", "30", "50", "59.94", "60"]
@@ -144,8 +217,11 @@ class OverrideDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self, settings_path: Path | None = None):
         super().__init__()
+        install_bundled_font()
         self.setWindowTitle("Multicam Folder Sync")
-        self.resize(1180, 820)
+        # Comfortable on a 1080p display: the default is under 900 px tall, and the window still resizes.
+        self.resize(1040, 820)
+        self.setMinimumSize(860, 600)
         self.settings_path = settings_path or settings_file()
         self.saved = load_settings(self.settings_path)
         self.angles: list = []
@@ -155,6 +231,9 @@ class MainWindow(QMainWindow):
         self.resolve_worker: ResolveWorker | None = None
         self.last_result = None
         self._rows: list = []
+        self.layout_spec = mvlayout.default_spec()
+        self._loading_item = False
+        self.color_value = "#ffffff"
         self.setAcceptDrops(True)  # the gig folder can be dropped anywhere on the window
         self._build()
         self._apply_style()
@@ -166,51 +245,63 @@ class MainWindow(QMainWindow):
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
+        root.setContentsMargins(8, 6, 8, 6)
+        root.setSpacing(4)
 
-        # Folder and output. The output stays in sync with the folder until the user edits it.
-        paths = QFormLayout()
+        # Two short path rows. The output stays in sync with the folder until the user edits it.
         self.folder_edit = QLineEdit()
-        self.folder_edit.setPlaceholderText("Gig folder — the parent of the numbered angle folders")
+        self.folder_edit.setPlaceholderText("Drop a gig folder here, or browse")
         browse_folder = QPushButton("Browse…")
         browse_folder.clicked.connect(self._browse_folder)
-        folder_row = QHBoxLayout()
-        folder_row.addWidget(self.folder_edit, 1)
-        folder_row.addWidget(browse_folder)
-        paths.addRow("Gig folder", folder_row)
         self.output_edit = QLineEdit()
-        self.output_edit.setPlaceholderText("Default: <gig folder>/<gig name>.fcpxml")
+        self.output_edit.setPlaceholderText("Default: <gig>/<gig name>.fcpxml")
         self.output_edit.textEdited.connect(self._output_edited)
         browse_out = QPushButton("Browse…")
         browse_out.clicked.connect(self._browse_output)
-        out_row = QHBoxLayout()
-        out_row.addWidget(self.output_edit, 1)
-        out_row.addWidget(browse_out)
-        paths.addRow("Output", out_row)
+        paths = QGridLayout()
+        paths.setHorizontalSpacing(6)
+        paths.setVerticalSpacing(2)
+        paths.addWidget(QLabel("Gig"), 0, 0)
+        paths.addWidget(self.folder_edit, 0, 1)
+        paths.addWidget(browse_folder, 0, 2)
+        paths.addWidget(QLabel("Output"), 1, 0)
+        paths.addWidget(self.output_edit, 1, 1)
+        paths.addWidget(browse_out, 1, 2)
         root.addLayout(paths)
-        hint = QLabel("Drop a gig folder anywhere on this window. Click a tile to choose the reference angle. "
-                      "The grid is reading order, the same order Resolve’s multicam viewer uses.")
-        hint.setWordWrap(True)
-        root.addWidget(hint)
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(self._build_grid())
-        splitter.addWidget(self._build_settings())
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
-        root.addWidget(splitter, 2)
+        tabs = QTabWidget()
+        tabs.setDocumentMode(True)
+        tabs.addTab(self._build_sync_page(), "Sync")
+        tabs.addTab(self._build_layout_page(), "Multiview")
+        self.tabs = tabs
 
-        root.addLayout(self._build_buttons())
+        lower = QWidget()
+        lower_layout = QVBoxLayout(lower)
+        lower_layout.setContentsMargins(0, 0, 0, 0)
+        lower_layout.setSpacing(4)
+        # buttons, progress, log and the table are filled in below; the splitter keeps the top compact.
+        self._lower = lower_layout
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(tabs)
+        split.addWidget(lower)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([280, 520])
+        root.addWidget(split, 1)
+        self._lower_layout = lower_layout
+
+        lower_layout.addLayout(self._build_buttons())
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
         self.progress.setValue(0)
         self.progress.setFormat("%p%")
-        root.addWidget(self.progress)
+        self.progress.setFixedHeight(14)
+        lower_layout.addWidget(self.progress)
         self.log = QTextEdit()
         self.log.setReadOnly(True)
         self.log.setFont(QFont("Menlo, Consolas, DejaVu Sans Mono", 11))
-        self.log.setMinimumHeight(90)
-        self.log.setMaximumHeight(160)
-        root.addWidget(self.log)
+        self.log.setFixedHeight(48)
+        lower_layout.addWidget(self.log)
 
         results_bar = QHBoxLayout()
         self.issues_only = QCheckBox("Show only LOW and flagged")
@@ -221,7 +312,7 @@ class MainWindow(QMainWindow):
         results_bar.addWidget(self.issues_only)
         results_bar.addStretch(1)
         results_bar.addWidget(self.override_btn)
-        root.addLayout(results_bar)
+        lower_layout.addLayout(results_bar)
 
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
@@ -233,32 +324,46 @@ class MainWindow(QMainWindow):
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(7, QHeaderView.Stretch)
         self.table.itemSelectionChanged.connect(self._selection_changed)
-        root.addWidget(self.table, 3)
+        lower_layout.addWidget(self.table, 1)
+
+    def _build_sync_page(self) -> QWidget:
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(4, 4, 4, 4)
+        row.setSpacing(8)
+        row.addWidget(self._build_grid(), 3, Qt.AlignTop)
+        row.addWidget(self._build_settings(), 2, Qt.AlignTop)
+        return page
 
     def _build_grid(self) -> QWidget:
-        box = QGroupBox("Angle map")
+        box = QGroupBox("Angles")
+        box.setToolTip("Click a tile to set the reference. Reading order matches Resolve’s multicam viewer. "
+                       "Drop the gig folder anywhere on the window.")
         layout = QVBoxLayout(box)
+        layout.setContentsMargins(6, 6, 6, 4)
+        layout.setSpacing(4)
         self.grid_host = QWidget()
         self.grid = QGridLayout(self.grid_host)
-        self.grid.setSpacing(6)
+        self.grid.setSpacing(4)
         self.tiles: list[QPushButton] = []
         # 16 buttons cover a 4x4 viewer. A 3x3 gig hides the last seven.
         for i in range(16):
             btn = QPushButton(f"{i + 1}")
-            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-            btn.setMinimumSize(120, 72)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.setFixedHeight(44)
             btn.clicked.connect(lambda checked=False, n=i: self._pick_ref(n))
             self.tiles.append(btn)
             self.grid.addWidget(btn, i // 4, i % 4)
-        layout.addWidget(self.grid_host, 1)
+        layout.addWidget(self.grid_host)
         self.grid_caption = QLabel("No gig folder yet.")
-        self.grid_caption.setWordWrap(True)
         layout.addWidget(self.grid_caption)
         return box
 
     def _build_settings(self) -> QWidget:
         box = QGroupBox("Settings")
         form = QFormLayout(box)
+        form.setSpacing(2)
+        form.setContentsMargins(8, 8, 8, 4)
         self.fps = QComboBox()
         self.fps.addItems(FPS_CHOICES)
         form.addRow("Timeline fps", self.fps)
@@ -286,66 +391,144 @@ class MainWindow(QMainWindow):
         ov_row.addWidget(ov_btn)
         form.addRow("Overrides", ov_row)
 
-        self.multiview = QCheckBox("Render ATEM-style multiview")
-        self.preview = QCheckBox("Preview size (960×540, low bitrate)")
+        self.multiview = QCheckBox("Render multiview after sync")
+        self.preview = QCheckBox("Preview size (half resolution)")
+        self.preview.toggled.connect(lambda _c: self._refresh_preview())
         form.addRow(self.multiview)
         form.addRow(self.preview)
-        self.overlay_on = QCheckBox("Text overlay")
-        self.overlay_text = QLineEdit()
-        self.overlay_text.setPlaceholderText("Burned title, or leave empty")
-        use_name = QPushButton("Use folder name")
-        use_name.clicked.connect(self._fill_folder_name)
-        text_row = QHBoxLayout()
-        text_row.addWidget(self.overlay_text, 1)
-        text_row.addWidget(use_name)
-        self.overlay_v = QComboBox()
-        self.overlay_v.addItems(["top", "bottom"])
-        self.overlay_h = QComboBox()
-        self.overlay_h.addItems(["left", "center", "right"])
-        self.overlay_h.setCurrentText("center")
-        self.overlay_size = QSpinBox()
-        self.overlay_size.setRange(12, 160)
-        self.overlay_size.setValue(42)
-        form.addRow(self.overlay_on)
-        form.addRow("Overlay text", text_row)
-        pos = QHBoxLayout()
-        pos.addWidget(self.overlay_v)
-        pos.addWidget(self.overlay_h)
-        pos.addWidget(QLabel("px"))
-        pos.addWidget(self.overlay_size)
-        form.addRow("Overlay position", pos)
-
-        self.tc_on = QCheckBox("Burn timeline timecode")
-        self.tc_start = QLineEdit("00:00:00:00")
-        self.tc_start.setMinimumWidth(128)
-        hour = QPushButton("01:00:00:00")
-        hour.clicked.connect(lambda: self.tc_start.setText("01:00:00:00"))
-        zero = QPushButton("00:00:00:00")
-        zero.clicked.connect(lambda: self.tc_start.setText("00:00:00:00"))
-        tc_row = QHBoxLayout()
-        tc_row.addWidget(self.tc_start)
-        tc_row.addWidget(zero)
-        tc_row.addWidget(hour)
-        tc_row.addStretch(1)
-        self.tc_v = QComboBox()
-        self.tc_v.addItems(["top", "bottom"])
-        self.tc_v.setCurrentText("bottom")
-        self.tc_h = QComboBox()
-        self.tc_h.addItems(["left", "center", "right"])
-        self.tc_h.setCurrentText("center")
-        tc_pos = QHBoxLayout()
-        tc_pos.addWidget(self.tc_v)
-        tc_pos.addWidget(self.tc_h)
-        tc_pos.addStretch(1)
-        form.addRow(self.tc_on)
-        form.addRow("Start timecode", tc_row)
-        form.addRow("Timecode position", tc_pos)
-        note = QLabel("One timecode for the whole grid. It is the start value on the first frame of the "
-                      "reference angle’s first file, and it keeps counting across spanned files. "
-                      "Picture before that file shows a leading minus (−00:00:12:05), not a clamped zero.")
-        note.setWordWrap(True)
-        form.addRow(note)
+        hint = QLabel("Header, date, and timecode are on the Multiview tab. Every label is editable.")
+        hint.setWordWrap(True)
+        form.addRow(hint)
         return box
+
+    def _build_layout_page(self) -> QWidget:
+        page = QWidget()
+        row = QHBoxLayout(page)
+        row.setContentsMargins(4, 4, 4, 4)
+        row.setSpacing(8)
+        left = QVBoxLayout()
+        self.layout_preview = LayoutPreview()
+        left.addWidget(self.layout_preview, 1)
+        self.res_label = QLabel("")
+        left.addWidget(self.res_label)
+        still = QPushButton("Render still")
+        still.setToolTip("One ffmpeg frame of black tiles, using the same layout as the video.")
+        still.clicked.connect(self._render_still)
+        left.addWidget(still)
+        row.addLayout(left, 3)
+
+        side = QVBoxLayout()
+        bands = QHBoxLayout()
+        self.header_pct = QSpinBox()
+        self.header_pct.setRange(0, 80)
+        self.header_pct.setSuffix("%")
+        self.header_pct.setValue(22)
+        self.footer_pct = QSpinBox()
+        self.footer_pct.setRange(0, 80)
+        self.footer_pct.setSuffix("%")
+        self.header_pct.valueChanged.connect(lambda _v: self._refresh_preview())
+        self.footer_pct.valueChanged.connect(lambda _v: self._refresh_preview())
+        bands.addWidget(QLabel("Header"))
+        bands.addWidget(self.header_pct)
+        bands.addWidget(QLabel("Footer"))
+        bands.addWidget(self.footer_pct)
+        bands.addStretch(1)
+        side.addLayout(bands)
+        font_row = QHBoxLayout()
+        self.font_combo = QComboBox()
+        families = QFontDatabase.families()
+        self.font_combo.addItems(families)
+        if self.font_combo.findText("DejaVu Sans") < 0:
+            self.font_combo.insertItem(0, "DejaVu Sans")
+        self.font_combo.setCurrentText("DejaVu Sans")
+        self.font_combo.currentTextChanged.connect(lambda _t: self._refresh_preview())
+        font_row.addWidget(QLabel("Font"))
+        font_row.addWidget(self.font_combo, 1)
+        side.addLayout(font_row)
+
+        self.item_list = QListWidget()
+        self.item_list.setMaximumHeight(88)
+        self.item_list.currentRowChanged.connect(self._load_item_form)
+        side.addWidget(self.item_list)
+        item_btns = QHBoxLayout()
+        add = QPushButton("Add")
+        remove = QPushButton("Remove")
+        reset = QPushButton("Reset")
+        add.clicked.connect(self._add_item)
+        remove.clicked.connect(self._remove_item)
+        reset.clicked.connect(self._reset_layout)
+        for b in (add, remove, reset):
+            item_btns.addWidget(b)
+        side.addLayout(item_btns)
+
+        form = QFormLayout()
+        form.setSpacing(3)
+        self.item_kind = QComboBox()
+        self.item_kind.addItems(["text", "date", "timecode"])
+        self.item_text = QLineEdit()
+        self.item_text.setPlaceholderText("Words, or a prefix in front of the timecode")
+        self.item_date_fmt = QComboBox()
+        self.item_date_fmt.addItems(mvlayout.DATE_FORMATS)
+        self.item_date_src = QComboBox()
+        self.item_date_src.addItems(["folder", "today"])
+        self.item_zone = QComboBox()
+        self.item_zone.addItems(mvlayout.ZONES)
+        self.item_align = QComboBox()
+        self.item_align.addItems(mvlayout.ALIGNS)
+        self.item_x = QSpinBox()
+        self.item_x.setRange(-800, 800)
+        self.item_y = QSpinBox()
+        self.item_y.setRange(-400, 400)
+        self.item_size = QSpinBox()
+        self.item_size.setRange(8, 160)
+        self.item_size.setValue(36)
+        self.color_btn = QPushButton("Color")
+        self.color_btn.clicked.connect(self._pick_color)
+        self.item_box = QCheckBox("Background box")
+        for w in (self.item_kind, self.item_text, self.item_date_fmt, self.item_date_src,
+                  self.item_zone, self.item_align, self.item_x, self.item_y, self.item_size, self.item_box):
+            signal = w.currentTextChanged if isinstance(w, QComboBox) else (
+                w.valueChanged if isinstance(w, QSpinBox) else w.textChanged if isinstance(w, QLineEdit) else w.toggled)
+            signal.connect(lambda *_a: self._apply_item_form())
+        form.addRow("Kind", self.item_kind)
+        form.addRow("Text", self.item_text)
+        form.addRow("Date format", self.item_date_fmt)
+        form.addRow("Date from", self.item_date_src)
+        form.addRow("Place", self.item_zone)
+        form.addRow("Align", self.item_align)
+        form.addRow("X offset", self.item_x)
+        form.addRow("Y offset", self.item_y)
+        form.addRow("Size", self.item_size)
+        form.addRow(self.color_btn, self.item_box)
+        side.addLayout(form)
+
+        tc = QHBoxLayout()
+        self.tc_start = QLineEdit("00:00:00:00")
+        self.tc_start.setMaximumWidth(110)
+        self.tc_start.textChanged.connect(lambda _t: self._refresh_preview())
+        zero = QPushButton("00:00:00:00")
+        hour = QPushButton("01:00:00:00")
+        zero.clicked.connect(lambda: self.tc_start.setText("00:00:00:00"))
+        hour.clicked.connect(lambda: self.tc_start.setText("01:00:00:00"))
+        tc.addWidget(QLabel("Start TC"))
+        tc.addWidget(self.tc_start)
+        tc.addWidget(zero)
+        tc.addWidget(hour)
+        tc.addStretch(1)
+        side.addLayout(tc)
+        files = QHBoxLayout()
+        load = QPushButton("Load preset…")
+        save = QPushButton("Save preset…")
+        load.clicked.connect(self._load_preset)
+        save.clicked.connect(self._save_preset)
+        files.addWidget(load)
+        files.addWidget(save)
+        files.addStretch(1)
+        side.addLayout(files)
+        side.addStretch(1)
+        row.addLayout(side, 2)
+        self._reload_item_list()
+        return page
 
     def _build_buttons(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -378,11 +561,11 @@ class MainWindow(QMainWindow):
     def _apply_style(self) -> None:
         # A quiet dark window. Status colors are applied per table cell, not here.
         self.setStyleSheet("""
-            QWidget { font-size: 13px; }
-            QGroupBox { font-weight: 600; }
-            QPushButton { padding: 6px 10px; }
+            QWidget { font-size: 12px; }
+            QGroupBox { font-weight: 600; margin-top: 6px; }
+            QPushButton { padding: 3px 8px; }
             QPushButton[ref="true"] { background: #8a5a00; color: white; font-weight: 600; }
-            QTableWidget::item { padding: 2px 4px; }
+            QTableWidget::item { padding: 1px 4px; }
         """)
 
     # ------------------------------------------------------------------ settings
@@ -406,15 +589,17 @@ class MainWindow(QMainWindow):
         self.overrides.setText(s.get("overrides", ""))
         self.multiview.setChecked(bool(s.get("multiview", False)))
         self.preview.setChecked(bool(s.get("preview", False)))
-        self.overlay_on.setChecked(bool(s.get("overlay_on", False)))
-        self.overlay_text.setText(s.get("overlay_text", ""))
-        self.overlay_v.setCurrentText(s.get("overlay_v", "top"))
-        self.overlay_h.setCurrentText(s.get("overlay_h", "center"))
-        self.overlay_size.setValue(int(s.get("overlay_size", 42)))
-        self.tc_on.setChecked(bool(s.get("tc_on", False)))
+        if isinstance(s.get("layout"), dict):
+            self.layout_spec = mvlayout.spec_from_dict(s["layout"])
+        elif s.get("overlay_text"):
+            # A 0.3 settings file stored one overlay string. Keep those words on the text item.
+            self.layout_spec = mvlayout.default_spec()
+            for item in self.layout_spec.items:
+                if item.kind == "text":
+                    item.text = s["overlay_text"]
+                    break
         self.tc_start.setText(s.get("tc_start", "00:00:00:00"))
-        self.tc_v.setCurrentText(s.get("tc_v", "bottom"))
-        self.tc_h.setCurrentText(s.get("tc_h", "center"))
+        self._apply_spec_to_form()
 
     def gather_settings(self) -> dict:
         return {
@@ -433,15 +618,8 @@ class MainWindow(QMainWindow):
             "overrides": self.overrides.text().strip(),
             "multiview": self.multiview.isChecked(),
             "preview": self.preview.isChecked(),
-            "overlay_on": self.overlay_on.isChecked(),
-            "overlay_text": self.overlay_text.text(),
-            "overlay_v": self.overlay_v.currentText(),
-            "overlay_h": self.overlay_h.currentText(),
-            "overlay_size": self.overlay_size.value(),
-            "tc_on": self.tc_on.isChecked(),
             "tc_start": self.tc_start.text().strip() or "00:00:00:00",
-            "tc_v": self.tc_v.currentText(),
-            "tc_h": self.tc_h.currentText(),
+            "layout": mvlayout.spec_to_dict(self._current_spec()),
         }
 
     def closeEvent(self, event) -> None:
@@ -494,11 +672,187 @@ class MainWindow(QMainWindow):
     def _output_edited(self) -> None:
         self.output_touched = True
 
+    def _current_spec(self) -> mvlayout.LayoutSpec:
+        spec = self.layout_spec
+        spec.header_ratio = self.header_pct.value() / 100.0
+        spec.footer_ratio = self.footer_pct.value() / 100.0
+        spec.font_family = self.font_combo.currentText() or "DejaVu Sans"
+        return spec
+
+    def _apply_spec_to_form(self) -> None:
+        spec = self.layout_spec
+        self.header_pct.setValue(int(round(spec.header_ratio * 100)))
+        self.footer_pct.setValue(int(round(spec.footer_ratio * 100)))
+        if spec.font_family and self.font_combo.findText(spec.font_family) < 0:
+            self.font_combo.insertItem(0, spec.font_family)
+        if spec.font_family:
+            self.font_combo.setCurrentText(spec.font_family)
+        self._reload_item_list()
+
+    def _item_title(self, item: mvlayout.OverlayItem) -> str:
+        if item.kind == "date":
+            return f"Date {item.date_format} ({item.align})"
+        if item.kind == "timecode":
+            return f"Timecode {item.text or '(digits only)'} ({item.align})"
+        return f"Text: {item.text or '(empty)'} ({item.align})"
+
+    def _reload_item_list(self) -> None:
+        row = self.item_list.currentRow()
+        self.item_list.blockSignals(True)
+        self.item_list.clear()
+        for item in self.layout_spec.items:
+            self.item_list.addItem(self._item_title(item))
+        self.item_list.blockSignals(False)
+        if self.layout_spec.items:
+            self.item_list.setCurrentRow(max(0, min(row, len(self.layout_spec.items) - 1)))
+        else:
+            self._refresh_preview()
+
+    def _load_item_form(self, row: int) -> None:
+        if row < 0 or row >= len(self.layout_spec.items):
+            return
+        item = self.layout_spec.items[row]
+        self._loading_item = True
+        self.item_kind.setCurrentText(item.kind)
+        self.item_text.setText(item.text)
+        self.item_date_fmt.setCurrentText(item.date_format if item.date_format in mvlayout.DATE_FORMATS else "M-D-YY")
+        self.item_date_src.setCurrentText(item.date_source if item.date_source in ("folder", "today") else "folder")
+        self.item_zone.setCurrentText(item.zone if item.zone in mvlayout.ZONES else "header")
+        self.item_align.setCurrentText(item.align if item.align in mvlayout.ALIGNS else "left")
+        self.item_x.setValue(int(item.x))
+        self.item_y.setValue(int(item.y))
+        self.item_size.setValue(int(item.font_size))
+        self.item_box.setChecked(bool(item.box))
+        self.color_value = item.color or "#ffffff"
+        self.color_btn.setStyleSheet(f"background: {self.color_value};")
+        date = item.kind == "date"
+        self.item_text.setEnabled(not date)
+        self.item_date_fmt.setEnabled(date)
+        self.item_date_src.setEnabled(date)
+        self._loading_item = False
+        self._refresh_preview()
+
+    def _apply_item_form(self) -> None:
+        if self._loading_item:
+            return
+        row = self.item_list.currentRow()
+        if row < 0 or row >= len(self.layout_spec.items):
+            return
+        item = self.layout_spec.items[row]
+        item.kind = self.item_kind.currentText()
+        item.text = self.item_text.text()
+        item.date_format = self.item_date_fmt.currentText()
+        item.date_source = self.item_date_src.currentText()
+        item.zone = self.item_zone.currentText()
+        item.align = self.item_align.currentText()
+        item.x = int(self.item_x.value())
+        item.y = int(self.item_y.value())
+        item.font_size = int(self.item_size.value())
+        item.box = self.item_box.isChecked()
+        item.color = self.color_value
+        self.item_list.blockSignals(True)
+        self.item_list.item(row).setText(self._item_title(item))
+        self.item_list.blockSignals(False)
+        date = item.kind == "date"
+        self.item_text.setEnabled(not date)
+        self.item_date_fmt.setEnabled(date)
+        self.item_date_src.setEnabled(date)
+        self._refresh_preview()
+
+    def _refresh_preview(self) -> None:
+        if not hasattr(self, "layout_preview"):
+            return
+        spec = self._current_spec()
+        folder = Path(self.folder_edit.text().strip()).name if self.folder_edit.text().strip() else ""
+        names = [a.name for a in self.angles]
+        full = mvlayout.compute_layout(
+            max(1, len(self.angles) or 9), spec, preview=False, folder_name=folder,
+            sample_tc=self.tc_start.text().strip() or "00:00:00:00", angle_names=names,
+        )
+        prev = mvlayout.compute_layout(
+            max(1, len(self.angles) or 9), spec, preview=True, folder_name=folder,
+            sample_tc=self.tc_start.text().strip() or "00:00:00:00", angle_names=names,
+        )
+        shown = prev if self.preview.isChecked() else full
+        self.layout_preview.set_frame(shown, names)
+        self.res_label.setText(f"Full {full.width}×{full.height}    Preview {prev.width}×{prev.height}")
+
+    def _add_item(self) -> None:
+        self.layout_spec.items.append(mvlayout.OverlayItem(kind="text", text="Label", zone="header", align="left"))
+        self._reload_item_list()
+        self.item_list.setCurrentRow(len(self.layout_spec.items) - 1)
+
+    def _remove_item(self) -> None:
+        row = self.item_list.currentRow()
+        if 0 <= row < len(self.layout_spec.items):
+            del self.layout_spec.items[row]
+            self._reload_item_list()
+
+    def _reset_layout(self) -> None:
+        self.layout_spec = mvlayout.default_spec()
+        self._apply_spec_to_form()
+
+    def _pick_color(self) -> None:
+        chosen = QColorDialog.getColor(QColor(self.color_value), self, "Text color")
+        if not chosen.isValid():
+            return
+        self.color_value = chosen.name()
+        self.color_btn.setStyleSheet(f"background: {self.color_value};")
+        self._apply_item_form()
+
+    def _load_preset(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Load layout preset", str(HERE / "presets"), "JSON (*.json)")
+        if not path:
+            return
+        try:
+            self.layout_spec = mvlayout.load_preset(Path(path))
+        except (OSError, ValueError, json.JSONDecodeError, TypeError) as exc:
+            self._log(f"Could not load preset: {exc}")
+            return
+        self._apply_spec_to_form()
+        self._log(f"Loaded layout {path}")
+
+    def _save_preset(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Save layout preset", str(HERE / "presets" / "layout.json"), "JSON (*.json)")
+        if not path:
+            return
+        mvlayout.save_preset(Path(path), self._current_spec())
+        self._log(f"Saved layout {path}")
+
+    def _render_still(self) -> None:
+        spec = self._current_spec()
+        folder = Path(self.folder_edit.text().strip()).name if self.folder_edit.text().strip() else ""
+        names = [a.name for a in self.angles]
+        out = Path(tempfile.mkdtemp(prefix="mcsync_still_")) / "layout.png"
+        try:
+            render_layout_still(
+                spec, out, n_angles=max(1, len(self.angles) or 9), preview=self.preview.isChecked(),
+                folder_name=folder, angle_names=names, tc_start=self.tc_start.text().strip() or "00:00:00:00",
+            )
+        except ms.ToolError as exc:
+            self._log(str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle(f"Layout still {out.parent.name}")
+        layout = QVBoxLayout(dialog)
+        label = QLabel()
+        pix = QPixmap(str(out))
+        label.setPixmap(pix.scaledToWidth(min(900, pix.width()), Qt.SmoothTransformation))
+        layout.addWidget(label)
+        layout.addWidget(QLabel(str(out)))
+        dialog.resize(min(940, pix.width() + 40), min(760, pix.height() + 80))
+        dialog.exec()
+
     def _fill_folder_name(self) -> None:
+        """Kept so older call sites can drop the gig name onto the first text item."""
         folder = self.folder_edit.text().strip()
-        if folder:
-            self.overlay_text.setText(Path(folder).name)
-            self.overlay_on.setChecked(True)
+        if not folder:
+            return
+        for item in self.layout_spec.items:
+            if item.kind == "text":
+                item.text = Path(folder).name
+                break
+        self._reload_item_list()
 
     def set_folder(self, path: Path) -> None:
         """Used by tests and by the drop handler: point the window at a gig folder."""
@@ -530,9 +884,10 @@ class MainWindow(QMainWindow):
             self.output_edit.setText(str(path / f"{path.name}.fcpxml"))
         cols = 3 if len(angles) <= 9 else 4
         self.grid_caption.setText(
-            f"{len(angles)} angle(s), {cols}×{cols} grid. "
+            f"{len(angles)} angle(s), {cols}×{cols}. "
             + (f"Reference: folder {self.ref_number}." if self.ref_number else "Pick a reference.")
         )
+        self._refresh_preview()
 
     def _show_grid(self, angles) -> None:
         cols = 4 if len(angles) > 9 else 3
@@ -601,17 +956,10 @@ class MainWindow(QMainWindow):
     def _multiview_options(self, dry: bool) -> MultiviewOptions | None:
         if dry or not self.multiview.isChecked():
             return None
-        text = self.overlay_text.text() if self.overlay_on.isChecked() else ""
         return MultiviewOptions(
             preview=self.preview.isChecked(),
-            overlay_text=text,
-            overlay_vpos=self.overlay_v.currentText(),
-            overlay_hpos=self.overlay_h.currentText(),
-            overlay_size=int(self.overlay_size.value()),
-            timecode=self.tc_on.isChecked(),
             tc_start=self.tc_start.text().strip() or "00:00:00:00",
-            tc_vpos=self.tc_v.currentText(),
-            tc_hpos=self.tc_h.currentText(),
+            layout=self._current_spec(),
         )
 
     def _start(self, dry: bool) -> None:
@@ -628,7 +976,7 @@ class MainWindow(QMainWindow):
             output = folder / f"{folder.name}.fcpxml"
             self.output_edit.setText(str(output))
         try:
-            if self.tc_on.isChecked() and self.multiview.isChecked() and not dry:
+            if self.multiview.isChecked() and not dry:
                 ms.parse_timecode(self.tc_start.text().strip() or "00:00:00:00", Fraction(24))
             opts = self._options()
         except ms.ToolError as exc:

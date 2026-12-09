@@ -40,7 +40,7 @@ Then for real:
 python3 multicam_sync.py ~/Movies/MyGig --ref 5 -o ~/Movies/MyGig_synced.fcpxml
 ```
 It writes `MyGig_synced.fcpxml`, `MyGig_synced_sync_report.csv` and `..._sync_report.txt` next to it.
-Add `--multiview` to also write a synced grid video (`--multiview-preview` for a small 960×540 file). `--timecode` burns one counter for the whole grid; time before the reference's first frame shows as `-00:00:12:05`, not as zero.
+Add `--multiview` to also write a synced grid video with a header band (`--multiview-preview` for the half-size file). The timecode in that header is just the digits unless you set `--tc-prefix`. Time before the reference's first frame shows as `-00:00:12:05`, not as zero.
 A 1-hour, 6-camera gig takes a few minutes (most of it is ffmpeg reading the files). Re-runs are faster (audio is cached).
 
 Read the summary first:

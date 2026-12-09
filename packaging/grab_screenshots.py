@@ -31,16 +31,9 @@ def main() -> None:
             (d / f"C000{n}.MP4").write_bytes(b"")
     app = QApplication([])
     win = MainWindow(settings_path=Path("/tmp/mcsync_shot_gui.json"))
-    win.resize(1240, 1320)
-    win.log.setMaximumHeight(64)
-    win.table.setMinimumHeight(210)
     win.set_folder(gig)
     win.tiles[4].click()
     win.multiview.setChecked(True)
-    win.preview.setChecked(True)
-    win.overlay_on.setChecked(True)
-    win.overlay_text.setText(gig.name)
-    win.tc_on.setChecked(True)
     rows = [
         ms.ClipResult(1, 1, "1 Q2n Left", "C0001.MP4", "1 Q2n Left/C0001.MP4", "OK", 4.0, "00:00:04:00", 48.2, 3, 3, 8, "", "audio", ""),
         ms.ClipResult(5, 5, "5 Canon Center", "C0001.MP4", "5 Canon Center/C0001.MP4", "OK", 0.0, "00:00:00:00", None, 0, 0, None, "", "reference", ""),
@@ -56,6 +49,12 @@ def main() -> None:
     dest = out / "window.png"
     shot.save(str(dest))
     print(f"wrote {dest} {dest.stat().st_size} bytes {shot.width()}x{shot.height()}")
+    win.tabs.setCurrentIndex(1)
+    app.processEvents()
+    shot2 = win.grab()
+    dest2 = out / "multiview.png"
+    shot2.save(str(dest2))
+    print(f"wrote {dest2} {dest2.stat().st_size} bytes {shot2.width()}x{shot2.height()}")
 
 
 if __name__ == "__main__":

@@ -27,24 +27,32 @@ from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
 import multicam_sync as ms
+import mvlayout
 
-FULL = (1920, 1080)
-PREVIEW = (960, 540)
+FULL = (mvlayout.FULL_GRID_WIDTH, 1080)
+PREVIEW = (mvlayout.PREVIEW_GRID_WIDTH, 540)
 
 
 @dataclass
 class MultiviewOptions:
-    """What to burn and how big the grid is. Paths are filled in by the caller."""
+    """What to burn and how big the grid is.
+
+    `layout` is the band-and-items description. When it is omitted, the shipped
+    Three Ribbon preset is used. The older overlay_* and timecode flags still
+    adjust that preset so existing commands keep working.
+    """
     preview: bool = False
     overlay_text: str = ""
-    overlay_vpos: str = "top"          # top | bottom
-    overlay_hpos: str = "center"       # left | center | right
-    overlay_size: int = 42             # pixels at 1920x1080; preview scales this down
+    overlay_vpos: str = ""             # top | bottom, empty = leave the preset alone
+    overlay_hpos: str = ""             # left | center | right
+    overlay_size: int = 0              # 0 = leave the preset's sizes
     timecode: bool = False
     tc_start: str = "00:00:00:00"      # timecode of the reference angle's first frame
-    tc_vpos: str = "bottom"
-    tc_hpos: str = "center"
+    tc_prefix: str = ""                # drawn only when non-empty; the preset's prefix is empty
+    tc_vpos: str = ""
+    tc_hpos: str = ""
     output: Optional[Path] = None
+    layout: Optional[mvlayout.LayoutSpec] = None
 
 
 @dataclass
@@ -60,6 +68,7 @@ class FilterGraph:
     font_note: str = ""
     ref_frame: int = 0
     start_frames: int = 0
+    frame: Optional["mvlayout.FrameLayout"] = None
     text_files: List[Tuple[Path, str]] = field(default_factory=list)
 
 
@@ -154,6 +163,140 @@ def find_font() -> Optional[Path]:
                 if path and Path(path).is_file() and "Bold" not in Path(path).name and "Italic" not in Path(path).name:
                     return Path(path)
     return None
+
+
+def bundled_font() -> Optional[Path]:
+    for d in _bundle_dirs():
+        p = d / "DejaVuSans.ttf"
+        if p.is_file():
+            return p
+    return None
+
+
+def font_file_for_family(family: str) -> Optional[Path]:
+    """The font file for a family name, via fontconfig or, on a Mac, CoreText.
+
+    Returns None when the family is not actually installed. fontconfig's fc-match
+    always answers with some font, so a different family is treated as a miss.
+    """
+    family = (family or "").strip()
+    if not family:
+        return None
+    if shutil.which("fc-match"):
+        try:
+            got = subprocess.run(["fc-match", "-f", "%{family}\n%{file}\n", family],
+                                 capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            got = None
+        if got and got.returncode == 0:
+            lines = [ln.strip() for ln in got.stdout.splitlines() if ln.strip()]
+            if len(lines) >= 2 and Path(lines[-1]).is_file():
+                # fc-match reports the family it resolved. A fallback has a different name.
+                if family.lower() in lines[0].lower() or lines[0].lower() in family.lower():
+                    return Path(lines[-1])
+    if sys.platform == "darwin":
+        return _coretext_font_file(family)
+    return None
+
+
+def _coretext_font_file(family: str) -> Optional[Path]:
+    """Best-effort file lookup through CoreText. A missing framework just returns None."""
+    try:
+        import ctypes
+        ct = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreText.framework/CoreText")
+        cf = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    except OSError:
+        return None
+    try:
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        ct.CTFontCreateWithName.restype = ctypes.c_void_p
+        ct.CTFontCreateWithName.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_void_p]
+        ct.CTFontCopyAttribute.restype = ctypes.c_void_p
+        ct.CTFontCopyAttribute.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFURLGetFileSystemRepresentation.restype = ctypes.c_bool
+        cf.CFURLGetFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_char_p, ctypes.c_long]
+        name = cf.CFStringCreateWithCString(None, family.encode("utf-8"), 0x08000100)
+        font = ct.CTFontCreateWithName(name, 12.0, None)
+        if not font:
+            return None
+        url_attr = cf.CFStringCreateWithCString(None, b"CTFontURLAttribute", 0x08000100)
+        # kCTFontURLAttribute is a public constant; fall back to copying the URL via the name above
+        # only works if that string equals the attribute. Use the symbol when the loader has it.
+        attr = getattr(ct, "kCTFontURLAttribute", None)
+        key = ctypes.cast(attr, ctypes.c_void_p).value if attr else url_attr
+        url = ct.CTFontCopyAttribute(font, key)
+        if not url:
+            return None
+        buf = ctypes.create_string_buffer(1024)
+        if not cf.CFURLGetFileSystemRepresentation(url, True, buf, 1024):
+            return None
+        path = Path(buf.value.decode("utf-8"))
+        return path if path.is_file() else None
+    except Exception:
+        return None
+
+
+def resolve_font(family: Optional[str]) -> Tuple[Optional[Path], str]:
+    """A font file for drawtext. An unknown family falls back to the bundled DejaVu Sans."""
+    wanted = (family or "").strip()
+    bundled = bundled_font()
+    if not wanted or wanted.lower() in ("dejavu sans", "dejavu"):
+        if bundled is not None:
+            return bundled, ""
+        found = find_font()
+        return found, "" if found else "No font found; burns were skipped."
+    path = font_file_for_family(wanted)
+    if path is not None:
+        return path, ""
+    if bundled is not None:
+        return bundled, f"Font {wanted!r} was not found; using DejaVu Sans."
+    found = find_font()
+    note = f"Font {wanted!r} was not found."
+    return found, note if found else note + " No fallback font either; burns were skipped."
+
+
+def options_to_spec(opt: MultiviewOptions) -> mvlayout.LayoutSpec:
+    """The layout a render will use. Legacy flags edit the preset instead of replacing it."""
+    import copy
+    spec = copy.deepcopy(opt.layout) if opt.layout is not None else mvlayout.default_spec()
+    if opt.overlay_text:
+        texts = [i for i in spec.items if i.kind == "text"]
+        if texts:
+            texts[0].text = opt.overlay_text
+            if opt.overlay_size:
+                texts[0].font_size = opt.overlay_size
+            if opt.overlay_vpos == "bottom":
+                texts[0].zone = "footer"
+                spec.footer_ratio = spec.footer_ratio or 0.18
+            elif opt.overlay_vpos == "top":
+                texts[0].zone = "header"
+            if opt.overlay_hpos in ("left", "center", "right"):
+                texts[0].align = opt.overlay_hpos
+        else:
+            spec.items.insert(0, mvlayout.OverlayItem(
+                kind="text", text=opt.overlay_text, zone="footer" if opt.overlay_vpos == "bottom" else "header",
+                align=opt.overlay_hpos or "left", font_size=opt.overlay_size or 36,
+            ))
+    if opt.timecode and not any(i.kind == "timecode" for i in spec.items):
+        zone = "footer" if opt.tc_vpos == "bottom" else "header"
+        spec.items.append(mvlayout.OverlayItem(
+            kind="timecode", text=opt.tc_prefix, zone=zone, align=opt.tc_hpos or "right",
+        ))
+    else:
+        for item in spec.items:
+            if item.kind != "timecode":
+                continue
+            if opt.tc_prefix:
+                item.text = opt.tc_prefix
+            if opt.tc_vpos == "bottom":
+                item.zone = "footer"
+                spec.footer_ratio = spec.footer_ratio or 0.18
+            elif opt.tc_vpos == "top":
+                item.zone = "header"
+            if opt.tc_hpos in ("left", "center", "right"):
+                item.align = opt.tc_hpos
+    return spec
 
 
 def _encoders_text() -> str:
@@ -252,6 +395,80 @@ def _tc_text(n0: int, start: int, nominal: int) -> str:
     return f"text='{field}'"
 
 
+def _fontcolor(color: str) -> str:
+    c = (color or "#ffffff").strip()
+    if c.startswith("#") and len(c) == 7:
+        return "0x" + c[1:].upper()
+    return c or "white"
+
+
+def _prefix_for_expansion(prefix: str) -> str:
+    """A timecode prefix inside drawtext quotes, with expansion left on for the digits."""
+    out = []
+    for ch in prefix:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch in ":":
+            out.append("\\:")
+        elif ch == "'":
+            out.append("\\'")
+        elif ch == "%":
+            out.append("%%")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _tc_digits(n0: int, start: int, nominal: int) -> str:
+    """Escaped %{eif} expression for the absolute HH:MM:SS:FF of abs(n - n0 + start)."""
+    d = f"abs(n-{n0}+{start})"
+    return (
+        f"%{{eif\\:floor({d}/({nominal}*3600))\\:d\\:2}}"
+        f"\\:%{{eif\\:mod(floor({d}/({nominal}*60))\\,60)\\:d\\:2}}"
+        f"\\:%{{eif\\:mod(floor({d}/{nominal})\\,60)\\:d\\:2}}"
+        f"\\:%{{eif\\:mod({d}\\,{nominal})\\:d\\:2}}"
+    )
+
+
+def _burn_labels(chains: List[str], current: str, frame: mvlayout.FrameLayout, font: Optional[Path],
+                 ref_frame: int, start_frames: int, fps, note: str) -> str:
+    """Draw every layout item with the expressions compute_layout produced. Returns the last pad name."""
+    if font is None or not frame.labels:
+        return current
+    nominal = ms.nominal_fps(fps)
+    digits = _tc_digits(ref_frame, start_frames, nominal)
+    threshold = ref_frame - start_frames
+    font_esc = escape_drawtext(str(font))
+    for i, label in enumerate(frame.labels):
+        color = _fontcolor(label.color)
+        box = ":box=1:boxcolor=black@0.45:boxborderw=6" if label.box else ""
+        common = (f"fontsize={label.font_size}:fontcolor={color}{box}:"
+                  f"x={label.x_expr}:y={label.y_expr}")
+        if label.kind == "timecode":
+            prefix = _prefix_for_expansion(label.text)
+            # Two copies so a leading minus can appear without shifting the right edge of the digits.
+            # gte covers the non-negative count; lt covers pre-roll. One of them is always off.
+            chains.append(
+                f"{current}drawtext=fontfile={font_esc}:expansion=normal:text='{prefix}{digits}':{common}:"
+                f"enable='gte(n\\,{threshold})'[lb{i}a]"
+            )
+            chains.append(
+                f"[lb{i}a]drawtext=fontfile={font_esc}:expansion=normal:text='{prefix}-{digits}':{common}:"
+                f"enable='lt(n\\,{threshold})'[lb{i}b]"
+            )
+            current = f"[lb{i}b]"
+        else:
+            chains.append(
+                f"{current}" + _drawtext(
+                    font, label.text, fontsize=str(label.font_size), fontcolor=color,
+                    x=label.x_expr, y=label.y_expr,
+                    **({"box": "1", "boxcolor": "black@0.45", "boxborderw": "6"} if label.box else {}),
+                ) + f"[lb{i}]"
+            )
+            current = f"[lb{i}]"
+    return current
+
+
 def build_multiview_graph(plan: ms.Plan, opt: MultiviewOptions, font: Optional[Path] = None) -> FilterGraph:
     """Build the filtergraph for a plan that analyze() has already finalized.
 
@@ -260,21 +477,25 @@ def build_multiview_graph(plan: ms.Plan, opt: MultiviewOptions, font: Optional[P
     """
     if plan.duration_frames <= 0:
         raise ms.ToolError("Nothing to render: the timeline has no frames.")
+    spec = options_to_spec(opt)
+    names = [a.name for a in plan.angles]
+    frame = mvlayout.compute_layout(
+        len(plan.angles), spec, preview=opt.preview, folder_name=plan.root.name,
+        sample_tc=opt.tc_start or "00:00:00:00", angle_names=names,
+    )
+    chosen, font_note = resolve_font(spec.font_family)
     if font is None:
-        font = find_font()
-    note = "" if font is not None else "No font found (bundled DejaVu, system paths, or fontconfig); labels and burns were skipped."
-    preview = opt.preview
-    width, height = PREVIEW if preview else FULL
+        font = chosen
+    note = font_note
+    width, height = frame.width, frame.height
     n = len(plan.angles)
-    cols = ms.grid_cols(n)
-    side = cols
-    tile_w, tile_h = width // side, height // side
-    # The last column/row absorbs the remainder so 1920 and 1080 divide cleanly (1920/3 is exact; 4x4 too).
+    side = frame.cols
+    tile_w, tile_h = frame.tile_w, frame.tile_h
     fps = plan.fps
     fps_s = _fps(fps)
     total = plan.duration_frames
     dur_s = float(Fraction(total) / fps)
-    fast = "fast_bilinear" if preview else "bilinear"
+    fast = "fast_bilinear" if opt.preview else "bilinear"
     chains: List[str] = []
     inputs: List[Path] = []
     index: dict = {}
@@ -339,54 +560,14 @@ def build_multiview_graph(plan: ms.Plan, opt: MultiviewOptions, font: Optional[P
 
     layout = "|".join(f"{(i % side) * tile_w}_{(i // side) * tile_h}" for i in range(side * side))
     chains.append(f"{''.join(tiles)}xstack=inputs={side * side}:layout={layout}:fill=black[grid]")
-
-    # Program text and the one timecode sit on the finished grid, not on each tile.
-    current = "[grid]"
-    vpos_same = bool(opt.overlay_text.strip()) and opt.timecode and opt.overlay_vpos == opt.tc_vpos and opt.overlay_hpos == opt.tc_hpos
-    overlay_px = opt.overlay_size if not preview else max(14, int(round(opt.overlay_size * PREVIEW[1] / FULL[1])))
-    if opt.overlay_text.strip() and font is not None:
-        x, y = _xy(opt.overlay_hpos, opt.overlay_vpos, 24)
-        chains.append(
-            f"{current}" + _drawtext(
-                font, opt.overlay_text.strip(), fontsize=str(overlay_px), fontcolor="white",
-                box="1", boxcolor="black@0.45", boxborderw="12", x=x, y=y,
-            ) + "[titled]"
-        )
-        current = "[titled]"
+    # The header (and optional footer) sit outside the 16:9 grid. pad adds those bands.
+    chains.append(
+        f"[grid]pad={frame.width}:{frame.height}:0:{frame.header_h}:black[framed]"
+    )
     ref_frame = reference_zero_frame(plan)
-    start_frames = ms.parse_timecode(opt.tc_start, fps) if opt.timecode else 0
-    if opt.timecode:
-        if font is None:
-            note = (note + " " if note else "") + "Timecode was not burned because no font was found."
-        else:
-            nominal = ms.nominal_fps(fps)
-            tc_px = max(18, height // 27)
-            extra = (overlay_px + 18) if vpos_same else 0
-            x, y = _xy(opt.tc_hpos, opt.tc_vpos, 24, extra)
-            # Leave a column for the minus so the digits don't jump when pre-roll ends.
-            sign_w = max(12, int(round(tc_px * 0.55)))
-            num_x = x if opt.tc_hpos != "left" else str(24 + sign_w)
-            if opt.tc_hpos == "left":
-                sign_x = "24"
-            elif opt.tc_hpos == "right":
-                sign_x = f"w-text_w-{24 + sign_w}"
-                num_x = f"w-text_w-{24}"
-            else:
-                # Center the digits; the minus hangs just to their left and only during pre-roll.
-                num_x = "(w-text_w)/2"
-                sign_x = f"(w-text_w)/2-{sign_w}"
-            threshold = ref_frame - start_frames
-            font_esc = escape_drawtext(str(font))
-            chains.append(
-                f"{current}drawtext=fontfile={font_esc}:{_tc_text(ref_frame, start_frames, nominal)}:"
-                f"fontsize={tc_px}:fontcolor=white:box=1:boxcolor=black@0.5:boxborderw=10:"
-                f"x={num_x}:y={y}[tcnums]"
-            )
-            chains.append(
-                f"[tcnums]drawtext=fontfile={font_esc}:text='-':expansion=none:fontsize={tc_px}:fontcolor=white:"
-                f"box=1:boxcolor=black@0.5:boxborderw=8:x={sign_x}:y={y}:enable='lt(n\\,{threshold})'[vout]"
-            )
-            current = "[vout]"
+    start_frames = ms.parse_timecode(opt.tc_start or "00:00:00:00", fps)
+    current = "[framed]"
+    current = _burn_labels(chains, current, frame, font, ref_frame, start_frames, fps, note)
     if current != "[vout]":
         chains.append(f"{current}null[vout]")
 
@@ -416,7 +597,7 @@ def build_multiview_graph(plan: ms.Plan, opt: MultiviewOptions, font: Optional[P
 
     return FilterGraph(
         inputs=inputs, graph=";".join(chains), width=width, height=height, fps=fps, duration_s=dur_s,
-        font=font, font_note=note, ref_frame=ref_frame, start_frames=start_frames,
+        font=font, font_note=note, ref_frame=ref_frame, start_frames=start_frames, frame=frame,
     )
 
 
@@ -476,4 +657,50 @@ def render_multiview(plan: ms.Plan, opt: MultiviewOptions, output: Path, progres
         raise ms.ToolError(f"Multiview render failed: {detail}")
     if progress is not None:
         ms._emit_progress(progress, f"Rendered {output}", 1.0)
+    return output
+
+
+def render_layout_still(spec: mvlayout.LayoutSpec, output: Path, *, n_angles: int = 9, preview: bool = True,
+                        folder_name: str = "", angle_names: Optional[List[str]] = None,
+                        tc_start: str = "00:00:00:00") -> Path:
+    """One real ffmpeg frame of the layout: black tiles, the same bands and burns as the video.
+
+    There is no show footage. It exists so the preview can be checked against ffmpeg's drawing.
+    """
+    from fractions import Fraction
+    n_angles = max(1, min(16, n_angles))
+    frame = mvlayout.compute_layout(
+        n_angles, spec, preview=preview, folder_name=folder_name, sample_tc=tc_start, angle_names=angle_names,
+    )
+    font, _note = resolve_font(spec.font_family)
+    names = list(angle_names or [])
+    chains: List[str] = []
+    tags: List[str] = []
+    slots = frame.cols * frame.rows
+    for i in range(slots):
+        base = f"color=c=black:s={frame.tile_w}x{frame.tile_h}:r=24:d=0.08,format=yuv420p,setsar=1"
+        if font is not None and i < n_angles:
+            label = f"{i + 1}  {names[i]}" if i < len(names) else str(i + 1)
+            base += "," + _drawtext(
+                font, label, fontsize=str(max(12, frame.tile_h // 11)), fontcolor="white",
+                box="1", boxcolor="black@0.55", boxborderw="4", x="8", y="6",
+            )
+        if font is not None:
+            base += ",drawbox=x=1:y=1:w=iw-2:h=ih-2:color=white@0.35:t=1"
+        chains.append(f"{base}[t{i}]")
+        tags.append(f"[t{i}]")
+    layout = "|".join(f"{(i % frame.cols) * frame.tile_w}_{(i // frame.cols) * frame.tile_h}" for i in range(slots))
+    chains.append(f"{''.join(tags)}xstack=inputs={slots}:layout={layout}:fill=black[grid]")
+    chains.append(f"[grid]pad={frame.width}:{frame.height}:0:{frame.header_h}:black[framed]")
+    start = ms.parse_timecode(tc_start or "00:00:00:00", Fraction(24))
+    current = _burn_labels(chains, "[framed]", frame, font, 0, start, Fraction(24), "")
+    chains.append(f"{current}null[vout]")
+    output = Path(output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    cmd = ["ffmpeg", "-y", "-nostdin", "-hide_banner", "-filter_complex", ";".join(chains),
+           "-map", "[vout]", "-frames:v", "1", str(output)]
+    proc = subprocess.run(cmd, capture_output=True)
+    if proc.returncode != 0:
+        tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise ms.ToolError(f"Layout still failed: {tail[-1] if tail else proc.returncode}")
     return output

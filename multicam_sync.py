@@ -38,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("ERROR: numpy is required.  Install it with:  python3 -m pip install numpy")
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mts", ".m2ts", ".mxf", ".mkv", ".avi", ".mpg", ".mpeg", ".mpeg4", ".ts"}
 MAX_RESOLVE_ANGLES = 16
@@ -2043,35 +2043,46 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--multiview", action="store_true",
                     help="after sync, also render one synced grid video (ATEM-style labels, reference audio)")
     ap.add_argument("--multiview-preview", action="store_true",
-                    help="with --multiview: 960x540 low-bitrate preview instead of 1920x1080")
+                    help="with --multiview: half-resolution preview instead of the full frame")
     ap.add_argument("--multiview-output", type=Path, help="multiview mp4 path (default: next to the fcpxml)")
-    ap.add_argument("--overlay-text", default="", help="text burned on the multiview (default: none)")
-    ap.add_argument("--overlay-vpos", choices=["top", "bottom"], default="top", help="vertical position of --overlay-text")
-    ap.add_argument("--overlay-hpos", choices=["left", "center", "right"], default="center",
-                    help="horizontal position of --overlay-text")
-    ap.add_argument("--overlay-size", type=int, default=42, help="overlay font size in pixels at 1920x1080 (default 42)")
-    ap.add_argument("--timecode", action="store_true", help="burn one running timecode on the multiview")
+    ap.add_argument("--layout", type=Path, help="JSON layout preset for the multiview (default: presets/three-ribbon.json)")
+    ap.add_argument("--header-pct", type=float, default=None, help="header band height as a percent of one tile (default from the preset)")
+    ap.add_argument("--footer-pct", type=float, default=None, help="footer band height as a percent of one tile (default 0)")
+    ap.add_argument("--overlay-text", default="", help="replace the preset's text item (default: leave the preset)")
+    ap.add_argument("--overlay-vpos", choices=["top", "bottom"], default=None, help="move the text item to the header or footer")
+    ap.add_argument("--overlay-hpos", choices=["left", "center", "right"], default=None, help="align the text item")
+    ap.add_argument("--overlay-size", type=int, default=0, help="text size in pixels at the 1920-wide frame (0 keeps the preset)")
+    ap.add_argument("--timecode", action="store_true", help="ensure the multiview has a timecode item")
+    ap.add_argument("--tc-prefix", default="", help="optional text before the timecode digits (default: none)")
     ap.add_argument("--tc-start", default="00:00:00:00",
                     help="timecode shown on the first frame of the reference angle's first file (default 00:00:00:00)")
-    ap.add_argument("--tc-vpos", choices=["top", "bottom"], default="bottom", help="vertical position of the timecode")
-    ap.add_argument("--tc-hpos", choices=["left", "center", "right"], default="center",
-                    help="horizontal position of the timecode")
+    ap.add_argument("--tc-vpos", choices=["top", "bottom"], default=None, help="move the timecode to the header or footer")
+    ap.add_argument("--tc-hpos", choices=["left", "center", "right"], default=None, help="align the timecode")
     ap.add_argument("--version", action="version", version=__version__)
     return ap
 
 
 def _multiview_from_args(args):
     """Build MultiviewOptions from CLI flags, or None when --multiview was not given."""
-    extras = bool(args.overlay_text or args.timecode or args.multiview_preview or args.multiview_output)
+    extras = bool(args.overlay_text or args.timecode or args.multiview_preview or args.multiview_output
+                  or args.layout or args.header_pct is not None or args.footer_pct is not None or args.tc_prefix)
     if extras and not args.multiview:
-        raise ToolError("--overlay-text, --timecode, --multiview-preview and --multiview-output require --multiview")
+        raise ToolError("--layout, --overlay-text, --timecode, --multiview-preview and --multiview-output require --multiview")
     if not args.multiview:
         return None
     from multiview import MultiviewOptions
+    import mvlayout
+    spec = mvlayout.load_preset(args.layout) if args.layout else mvlayout.default_spec()
+    if args.header_pct is not None:
+        spec.header_ratio = args.header_pct / 100.0
+    if args.footer_pct is not None:
+        spec.footer_ratio = args.footer_pct / 100.0
     return MultiviewOptions(
-        preview=args.multiview_preview, overlay_text=args.overlay_text, overlay_vpos=args.overlay_vpos,
-        overlay_hpos=args.overlay_hpos, overlay_size=args.overlay_size, timecode=args.timecode,
-        tc_start=args.tc_start, tc_vpos=args.tc_vpos, tc_hpos=args.tc_hpos, output=args.multiview_output,
+        preview=args.multiview_preview, overlay_text=args.overlay_text,
+        overlay_vpos=args.overlay_vpos or "", overlay_hpos=args.overlay_hpos or "",
+        overlay_size=args.overlay_size, timecode=args.timecode, tc_prefix=args.tc_prefix,
+        tc_start=args.tc_start, tc_vpos=args.tc_vpos or "", tc_hpos=args.tc_hpos or "",
+        output=args.multiview_output, layout=spec,
     )
 
 

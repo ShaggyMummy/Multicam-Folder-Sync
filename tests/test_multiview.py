@@ -105,7 +105,14 @@ class EscapeAndTimecode(unittest.TestCase):
             preview=True, overlay_text="Union Jaxx: 100% 'live'", timecode=True, tc_start="00:00:00:00",
         )
         graph = multiview.build_multiview_graph(plan, opt)
-        self.assertEqual((graph.width, graph.height), (960, 540))
+        self.assertEqual((graph.width, graph.height), (graph.frame.width, graph.frame.height))
+        self.assertEqual(graph.width, 960)
+        self.assertGreater(graph.height, graph.frame.rows * graph.frame.tile_h)
+        self.assertIn(f"pad={graph.frame.width}:{graph.frame.height}:0:{graph.frame.header_h}:black", graph.graph)
+        for label in graph.frame.labels:
+            self.assertIn(f"x={label.x_expr}", graph.graph)
+            self.assertIn(f"y={label.y_expr}", graph.graph)
+        self.assertNotIn("REC TC", graph.graph)
         self.assertIn("NO INPUT", graph.graph)
         self.assertIn("xstack=inputs=9", graph.graph)
         self.assertIn("1  1 Left", graph.graph.replace("\\", ""))
@@ -182,8 +189,10 @@ class RenderShort(unittest.TestCase):
                  "-of", "default=nw=1", str(out)],
                 capture_output=True, text=True, check=True,
             )
-            self.assertIn("width=960", probe.stdout)
-            self.assertIn("height=540", probe.stdout)
+            spec = multiview.options_to_spec(multiview.MultiviewOptions(preview=True, timecode=True, overlay_text="Gig Å: 100%"))
+            expect = __import__("mvlayout").compute_layout(2, spec, preview=True, folder_name="Gig Å", sample_tc="00:00:00:00")
+            self.assertIn(f"width={expect.width}", probe.stdout)
+            self.assertIn(f"height={expect.height}", probe.stdout)
             self.assertIn("codec_type=video", probe.stdout)
             self.assertIn("codec_type=audio", probe.stdout)
             self.assertTrue(any(isinstance(f, float) for _, f in messages))

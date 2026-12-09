@@ -8,7 +8,7 @@ sync itself and writes an FCPXML 1.8 timeline; Resolve's own *Convert Compound C
 Built for live-production shoots: 6 or 9 cameras, each recording one or many files (Zoom Q2n-4K, Canon HF R800, Panasonic GH4,
 Blackmagic ATEM ISO). Your media is only read.
 
-Status: **0.3.0**. 0.2 reworks the matching after the first real dry run (Union Jaxx, 53 clips) disagreed with itself: see "What changed in 0.2". 0.3 adds a desktop window, an optional multiview render, and the `<library>` wrapper Resolve 18.6 needs to import the FCPXML. The sync math is the 0.2 engine. Tested on synthetic media on Linux; the Resolve import of the library wrapper is in progress on the Mac. See "Unverified".
+Status: **0.4.0**. The sync math is still the 0.2 engine. 0.3 added the window, the multiview, and the `<library>` wrapper Resolve 18.6 needs. 0.4 tightens the window and gives the multiview a header band with an editable layout. See "Unverified".
 
 ## Setup
 
@@ -134,6 +134,7 @@ the timeline rate.
 
 - Choose the gig folder with Browse, or drop the folder on the window. An output path is optional; the default is `<gig folder>/<gig name>.fcpxml`.
 - The angle map is the 3×3 or 4×4 grid Resolve's multicam viewer uses, reading order, with each folder's name and clip count. Click a tile to make it the reference.
+- The window opens under 900 px tall so it fits a 1080p display, and it still resizes. Sync settings sit beside the angle grid. The header, date, and timecode live on the **Multiview** tab.
 - The settings are the CLI options you actually change: fps override, minimum PSR, low-confidence PSR, probe spacing, order check, reverse lanes, the experimental multicam file, an overrides file, the debug probe log, and the audio cache.
 - **Dry run** and **Sync & write** run on a worker thread, with a progress bar, a live log, and **Cancel**.
 - The results table is one row per clip: angle, file, status (OK green, LOW amber, FLAG red), timeline position as timecode, PSR, slices that agreed, drift, and notes. "Show only LOW and flagged" hides the OK rows.
@@ -143,22 +144,31 @@ the timeline rate.
 
 ## Multiview render
 
-Optional, after a real sync (not a dry run). A checkbox in the window, or `--multiview` on the command line. ffmpeg writes one mp4 of every angle in the same 3×3 or 4×4 grid, each tile labeled with its angle number and folder name, with the reference angle's audio. A gap is black with **NO INPUT**. Empty grid slots (6 cameras in a 3×3, for example) stay black and unlabeled.
+Optional, after a real sync (not a dry run). A checkbox in the window, or `--multiview` on the command line. ffmpeg writes one mp4 of every angle in the same 3×3 or 4×4 grid of **16:9 tiles**, with a black header band above the grid (and an optional footer). Each tile is labeled with its angle number and folder name. The soundtrack is the reference angle. A gap is black with **NO INPUT**.
+
+The picture is taller than 16:9 because of the bands. A 9-angle full render is 1920×1160 with the shipped preset (80 px header). Preview mode is exactly half of that, 960×580, at a low bitrate. On a Mac, ffmpeg's VideoToolbox H.264 encoder is used when that build lists `h264_videotoolbox` (with a software fallback). Everywhere else the encoder is libx264 `veryfast`. One ffmpeg process reads the sources and writes the mp4.
 
 ```
 python3 multicam_sync.py /path/to/gig --ref 5 -o gig.fcpxml --multiview
 python3 multicam_sync.py /path/to/gig --ref 5 --multiview --multiview-preview
+python3 multicam_sync.py /path/to/gig --ref 5 --multiview --layout presets/three-ribbon.json
 ```
 
-`--multiview-preview` is 960×540 at a low bitrate, for a quick look on the 2013 Mac Pro. Full size is 1920×1080. On a Mac, ffmpeg's VideoToolbox H.264 encoder is used when that build of ffmpeg lists `h264_videotoolbox` (with a software fallback). Everywhere else the encoder is libx264 `veryfast`. One ffmpeg process reads the sources and writes the mp4; it does not make a giant intermediate per angle. The progress bar follows ffmpeg's clock.
+![Multiview tab: to-scale preview of the header and the 16:9 grid](docs/screenshots/multiview.png)
 
-**Text overlay.** `--overlay-text "Union Jaxx"` (or the checkbox, plus **Use folder name** to fill the gig folder's name). Position is `--overlay-vpos top|bottom` and `--overlay-hpos left|center|right`. `--overlay-size` is the pixel size at 1920×1080 (the preview scales it down). The text sits on a semi-transparent black box. An empty string draws nothing.
+**Layout.** The Multiview tab draws the output frame to scale: gray 16:9 tiles, the header and footer, and every text item in the chosen font. The line under the drawing is the real output size (`Full 1920×1160    Preview 960×580`). That drawing and the filter graph call the same `compute_layout()`, so a header that is 80 px in the preview is 80 px in the file. **Render still** writes one ffmpeg frame of black tiles if you want to see the rasterizer agree.
 
-**One timecode for the whole picture**, not per tile and not per clip. `--timecode` and `--tc-start 00:00:00:00` (the default). `00:00:00:00`, or whatever you put in `--tc-start` (the window has a 01:00:00:00 button), is the first frame of the reference angle's **first file**. It then runs straight through spanned reference files at the timeline frame rate. It is non-drop: the frame field counts 0–23 at 23.976 and 0–29 at 29.97, which is how an editor's NDF counter works, so it is not wall-clock time.
+Items are a list you can edit, add, and remove. Nothing in the burn is fixed:
 
-If some other angle starts before that first reference frame, the multiview includes that pre-roll and the counter goes negative with a leading minus, for example `-00:00:12:05`. It is not clamped to zero. With a start of `01:00:00:00` the same pre-roll counts down (`00:59:47:19`) and a minus appears only if the count actually passes through zero. Position is `--tc-vpos` and `--tc-hpos`.
+- a text item (the shipped preset says "Three Ribbon Studios", on the left — change the words),
+- a date item (format M-D-YY by default, taken from the gig folder name when it contains a date, otherwise today),
+- one timecode item. Its text is an optional prefix in front of the digits. The preset leaves the prefix **empty**, so the burn is `00:00:00:00`, not a label in front of it. Type a prefix if you want one.
 
-The burns use ffmpeg drawtext and a font found at runtime: the DejaVu file shipped in `fonts/`, then the usual macOS / Linux / Windows paths, then `fc-list`. If none of those exist the video is still rendered and the log says the labels were skipped. Characters that mean something to a filtergraph (colon, apostrophe, percent, backslash, comma, brackets) are escaped; Unicode is passed through as UTF-8. DejaVu does not contain CJK glyphs, so a Japanese folder name may show as boxes unless a system font that has those glyphs is chosen.
+Each item has its own font size, color, background box, zone (header, footer, or over the grid), snap (left, center, right), and x/y offsets. The font menu lists the system fonts; the chosen family is mapped to a font file with fontconfig or, on a Mac, CoreText, and falls back to the bundled DejaVu Sans. Save and load the whole look as JSON. `presets/three-ribbon.json` is the shipped default.
+
+**Timecode** is one counter for the whole picture, not per tile. `00:00:00:00`, or whatever you put in the start field, is the first frame of the reference angle's **first file**. It runs across spanned files at the timeline rate (non-drop: 30 frame numbers per timecode second at 29.97). Footage before that frame shows a leading minus, for example `-00:00:12:05`, and is not clamped. A start of `01:00:00:00` counts down through a short pre-roll (`00:59:47:19`) and only shows a minus if the count passes zero.
+
+`--header-pct` and `--footer-pct` override the band heights. `--overlay-text` replaces the text item. `--tc-prefix` sets the prefix when you want one.
 
 ## Overrides (manual positions)
 
@@ -181,6 +191,10 @@ so the tool warns about it.
 ## What changed in 0.3
 
 The sync decisions are unchanged. The FCPXML now has a `<library>` element around the event, because Resolve 18.6 rejected the 0.2 file. The window, the multiview, and Send to Resolve are new. `--multiview` and the overlay / timecode flags are off unless you ask for them, so a plain sync command writes the same files as 0.2 (plus the library wrapper inside the FCPXML).
+
+## What changed in 0.4
+
+The window is shorter: sync settings sit beside the angle grid, and the burn layout is on its own tab, so the default window fits a 1080p display. The multiview is a 16:9 tile grid plus a header band. The shipped preset puts the studio name on the left, the date in the middle, and a bare timecode on the right. Every one of those is editable, including an optional prefix in front of the digits. The preview and ffmpeg share one layout function.
 
 ## Unverified: Joshua to check in Resolve 18.6 Studio
 
@@ -216,7 +230,7 @@ reference with a 25 minute clip that starts 17 minutes in.
 
 ## Files
 
-`multicam_sync.py` (the tool), `gui.py` (the window), `multiview.py`, `resolve_send.py`, `tests/`, `fonts/DejaVuSans.ttf`, `QUICKSTART.md`, `overrides.example.*`, `requirements.txt`, `packaging/`. Based on the FCPXML writer of
+`multicam_sync.py` (the tool), `gui.py` (the window), `multiview.py`, `mvlayout.py` (the shared frame math), `presets/three-ribbon.json`, `resolve_send.py`, `tests/`, `fonts/DejaVuSans.ttf`, `QUICKSTART.md`, `overrides.example.*`, `requirements.txt`, `packaging/`. Based on the FCPXML writer of
 the ATEM converter in `/workspace/auto-switcher/atem_to_multicam.py`, but standalone (stdlib + numpy, plus PySide6 for the window).
 
 ## Packaging

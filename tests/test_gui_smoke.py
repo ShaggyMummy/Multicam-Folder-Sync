@@ -41,6 +41,8 @@ class GuiSmoke(unittest.TestCase):
             win = MainWindow(settings_path=tmp / "gui.json")
             win.show()
             self.app.processEvents()
+            self.assertLessEqual(win.height(), 900)
+            self.assertGreaterEqual(win.height(), 600)
             win.set_folder(root)
             self.app.processEvents()
             self.assertIn("Café", win.tile_text(0))
@@ -71,12 +73,21 @@ class GuiSmoke(unittest.TestCase):
             self.assertEqual(statuses, {"LOW", "FLAG"})
             # Settings survive a new window.
             win.min_psr.setValue(6.5)
-            win.overlay_text.setText("Gig Å")
+            win.item_text.setText("Gig Å")
+            self.app.processEvents()
+            self.assertEqual(win.layout_preview.frame.width, win.layout_preview.frame.width)
+            # The preview frame is the same object compute_layout would return for these settings.
+            import mvlayout
+            spec = win._current_spec()
+            expect = mvlayout.compute_layout(2, spec, preview=False, folder_name="Gig Å", sample_tc=win.tc_start.text())
+            self.assertEqual((win.layout_preview.frame.width, win.layout_preview.frame.height), (expect.width, expect.height))
+            self.assertEqual(win.layout_preview.frame.header_h, expect.header_h)
             win.close()
             again = MainWindow(settings_path=tmp / "gui.json")
             self.assertEqual(again.min_psr.value(), 6.5)
-            self.assertEqual(again.overlay_text.text(), "Gig Å")
+            self.assertEqual(again.layout_spec.items[0].text, "Gig Å")
             self.assertEqual(again.ref_number, 1)
+            self.assertLessEqual(again.height(), 900)
             again.close()
         finally:
             import shutil

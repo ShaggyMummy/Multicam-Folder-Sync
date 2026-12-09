@@ -1,0 +1,51 @@
+{
+  "name": "Three Ribbon Studios",
+  "header_ratio": 0.22,
+  "footer_ratio": 0.0,
+  "margin": 20,
+  "font_family": "DejaVu Sans",
+  "items": [
+    {
+      "kind": "text",
+      "text": "Three Ribbon Studios",
+      "date_format": "M-D-YY",
+      "date_source": "folder",
+      "zone": "header",
+      "align": "left",
+      "x": 0,
+      "y": 0,
+      "font_size": 36,
+      "color": "#ffffff",
+      "box": false,
+      "font_family": ""
+    },
+    {
+      "kind": "date",
+      "text": "",
+      "date_format": "M-D-YY",
+      "date_source": "folder",
+      "zone": "header",
+      "align": "center",
+      "x": 0,
+      "y": 0,
+      "font_size": 36,
+      "color": "#ffffff",
+      "box": false,
+      "font_family": ""
+    },
+    {
+      "kind": "timecode",
+      "text": "",
+      "date_format": "M-D-YY",
+      "date_source": "folder",
+      "zone": "header",
+      "align": "right",
+      "x": 0,
+      "y": 0,
+      "font_size": 36,
+      "color": "#ffffff",
+      "box": false,
+      "font_family": ""
+    }
+  ]
+}
