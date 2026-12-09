@@ -88,6 +88,7 @@ def plan_to_dict(plan: ms.Plan) -> dict:
         "warnings": list(plan.warnings),
         "duration_frames": plan.duration_frames,
         "debug": list(plan.debug),
+        # Kept so a 0.5/0.6 sidecar still loads. Writers ignore these and never emit bars.
         "fill_bars": bool(getattr(plan, "fill_bars", False)),
         "bars_mode": getattr(plan, "bars_mode", "clip") or "clip",
         "multicam_clip": bool(getattr(plan, "multicam_clip", False)),
@@ -502,8 +503,13 @@ def _plan_from_elements(items: List[Tuple[ET.Element, int, Optional[int]]], root
         warnings=warnings, duration_frames=max(seq_frames, end),
     )
     plan.recovered = "fcpxml"
-    plan.fill_bars = saw_clip or saw_generator
-    plan.bars_mode = "generator" if saw_generator and not saw_clip else "clip"
+    plan.fill_bars = False
+    plan.bars_mode = "clip"
+    if saw_clip or saw_generator:
+        warnings.append(
+            "Dropped SMPTE bars filler from this file. An angle that contained only bars is not here, "
+            "so later angle numbers may shift. Re-sync from the gig folder if that empty angle must stay."
+        )
     plan.multicam_clip = from_multicam
     plan.load_notes = []
     plan.timeline_name = ""

@@ -8,7 +8,7 @@ sync itself and writes an FCPXML 1.8 timeline; Resolve's own *Convert Compound C
 Built for live-production shoots: 6 or 9 cameras, each recording one or many files (Zoom Q2n-4K, Canon HF R800, Panasonic GH4,
 Blackmagic ATEM ISO). Your media is only read.
 
-Status: **0.6.0**. The sync math is still the 0.2 engine. 0.5 fills empty angle stretches with SMPTE bars. 0.6 can reopen a timeline and rewrite it without syncing again, and it can write a Multicam-Preview timeline that matches the multiview grid. The stacked timeline stays the default. The direct multicam clip is verified in Resolve 18.6 Studio. See "Unverified".
+Status: **0.6.1**. The sync math is still the 0.2 engine. 0.6 can reopen a timeline without syncing again and can write a Multicam-Preview timeline. 0.6.1 removes the SMPTE bars filler. The stacked timeline stays the default. The direct multicam clip is verified in Resolve 18.6 Studio. See "Unverified".
 
 ## Setup
 
@@ -158,7 +158,7 @@ The plan is stored in `gig.mcsync.json` next to the FCPXML: placements, paths, f
 
 Pass a gig folder to relink media that moved: `python3 multicam_sync.py --revise gig.fcpxml /new/gig`. Folders match by name and files by name.
 
-A flag you type replaces the saved setting. A flag you leave out stays as it was, so a revise does not turn bars on or reverse the lanes unless you ask. `--multicam-clip`, `--preview-timeline`, `--reverse-lanes`, `--no-reverse-lanes`, `--fill-bars`, `--no-fill-bars`, `--bars-mode`, `--ref`, and `--overrides` work that way.
+A flag you type replaces the saved setting. A flag you leave out stays as it was, so a revise does not reverse the lanes unless you ask. `--multicam-clip`, `--preview-timeline`, `--reverse-lanes`, `--no-reverse-lanes`, `--ref`, and `--overrides` work that way. `--fill-bars`, `--no-fill-bars`, and `--bars-mode` are still accepted and do nothing, with a one-line warning, so an old command does not crash.
 
 ## Multicam clip (direct)
 
@@ -170,7 +170,7 @@ A flag you type replaces the saved setting. A flag you leave out stays as it was
 
 The sequence is the multiview frame (1920×1160 with the shipped preset, or whatever header and footer you set), at the timeline frame rate. Each angle is its own lane with the same sync as the main timeline, scaled onto its tile with `adjust-transform`. Position is a percentage of the frame height (100 is the full height), origin at the center, positive Y up. Resolve multiplies an imported position by the clip's conform-fit fraction, so the file pre-divides by that fraction. Scale is a multiplier on the fitted picture, which puts a 16:9 camera on the 16:9 tile from the same layout the Multiview tab draws.
 
-Empty stretches follow the bars option. Audio is the reference angle only. Other angles are set to -96 dB, because Resolve 18.6 does not reliably mute a plain asset-clip with `srcEnable="video"` alone.
+Empty stretches are gaps, not color bars. Audio is the reference angle only. Other angles are set to -96 dB, because Resolve 18.6 does not reliably mute a plain asset-clip with `srcEnable="video"` alone.
 
 Camera names are not burned into the video. The PNG is the full frame, transparent over the grid, with the header and footer and the tile names. A tile name is the folder name with the leading number removed: `05 GH2 Center` becomes `GH2 Center`, including separators like `05_`, `05-`, and `05.`. The same names are the default on the ffmpeg multiview. The old `1  Folder name` label is the **Number and name** choice on the Multiview tab, off by default. Tile labels there are a checkbox, with font size (0 is automatic), position in the tile, and a box.
 
@@ -214,23 +214,18 @@ seconds on the **reference timeline** as printed in the report (`position_s`; th
 {"3 Right/R0002.MP4": 70.0, "4 Canon/MVI_0003.MP4": {"exclude": true}}
 ```
 
-## SMPTE bars in empty stretches
+## Empty angles
 
-On by default in the window (checkbox **Fill empty stretches with SMPTE bars**) and on the command line. `--no-fill-bars` leaves the old gaps. `--fill-bars` turns them back on.
+SMPTE bars are no longer written. Holes between an angle's own clips are ordinary gaps on the spine, and nothing at all on the other lanes (the real clips are what keep that lane).
 
-Every angle lane is filled from the start of the timeline to the end: the hole before that angle's first clip, the holes between its clips, and the hole after its last clip. The bars are on that same lane, so Convert Compound Clips (Timelines) to Multicam Clips still maps folder 1 to angle 1, and an angle with no footage still occupies its slot. The filler clips are named `BARS - 04 GH2 Left`. They meet the real clips on a frame boundary and do not cover them.
+An angle with no placed clips is still reserved, so folder N stays angle N after Convert to Multicam:
 
-**clip (default).** ffmpeg writes one short SMPTE HD bars movie, about ten seconds, at the timeline size and frame rate, next to the FCPXML:
+- The stacked timeline puts a **1-frame invisible clip** on that lane (`adjust-blend` amount 0, a 1×1 transparent PNG named `empty-lane.png` next to the FCPXML). FCPXML 1.8 does not allow a `<gap>` to carry a lane, so a gap cannot hold a connected track. One invisible frame is the smallest clip that can.
+- The direct multicam file always has one `mc-angle` per folder. An empty angle contains a gap, not a picture.
 
-```
-<output folder>/_multicam_sync/SMPTE_bars_1080p23976.mov
-```
+The report names any empty angle. If Resolve drops the 1-frame clip, later angles will shift; check the angle list. Revising a 0.5 or 0.6 file drops every `BARS` clip. An angle that was only bars, in a file with no `.mcsync.json`, cannot be rebuilt from the XML, and the report says so.
 
-A longer gap repeats that file. It is ProRes 422 Proxy (`prores_ks`) when ffmpeg has that encoder, otherwise DNxHR LB. Both are intraframe and play in Resolve 18.6 on Monterey without a plugin. The audio is **silent stereo**, not the SMPTE 1 kHz tone, so a gap does not beep. The audio stream is there so the angle does not lose its audio patch on the bars stretches. The file is reused if you sync the same size and rate again.
-
-**generator (experimental).** `--bars-mode generator` does not write a movie. Each gap is an FCPXML `<video>` pointing at FCP's Color Bars Motion template (`~/Generators.localized/.../Color Bars.motn`). Resolve might map that to its own SMPTE generator, or the clip may come in offline. The ProRes file is the one to trust.
-
-The multiview movie is separate. Empty tiles stay black with **NO INPUT** unless you tick **Empty tiles: SMPTE bars** (or pass the gaps option in code). That does not change the timeline.
+The multiview's empty tiles stay black with **NO INPUT**.
 
 ## Lane order, and why (UNVERIFIED until tested in Resolve)
 
@@ -246,7 +241,7 @@ The sync decisions are unchanged. The FCPXML now has a `<library>` element aroun
 
 ## What changed in 0.5
 
-Empty stretches of every angle — before the first clip, between clips, and after the last clip — can be SMPTE bars. The default is a short ProRes 422 Proxy movie reused from `_multicam_sync/`. An experimental FCP generator mode is off unless you ask for it. The multiview still uses black and NO INPUT unless you opt in.
+Empty stretches are gaps, not color bars. An angle with no clips is kept with a 1-frame invisible clip on the stacked timeline and an empty angle in the direct multicam file. The multiview shows black and NO INPUT in an empty tile.
 
 ## What changed in 0.4
 
@@ -268,6 +263,7 @@ The Multicam clip (direct) file imports and plays on macOS Monterey. Joshua conf
 8. The multiview: labels readable (folder name without the leading number), NO INPUT in the gaps, reference audio in the right place, and the burned timecode at the first frame of the reference's first file (negative during pre-roll).
 9. Send to Resolve, with Studio open and a project current. The free version has no scripting module; the button should stay disabled there.
 10. Multicam-Preview: import `*_multicam_preview.fcpxml` on its own. Tiles should sit on the same grid as the Multiview tab, the overlay names should be readable, and only the reference angle should be heard. The static title is only a guide. The report's Position X/Y, Size, and Start TC are what the Movable Timecode Fusion title needs.
+11. An angle with no clips: the stacked timeline should still list it (a 1-frame clip that does not show a picture), and the direct multicam file should still have that angle. Folder 1 stays angle 1.
 
 ## Tests
 

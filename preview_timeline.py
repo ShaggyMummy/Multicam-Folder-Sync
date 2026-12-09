@@ -254,7 +254,7 @@ def render_overlay(frame: mvlayout.FrameLayout, path: Path, font: Optional[Path]
 
 
 def build_preview_fcpxml(plan: ms.Plan, name: str, frame: mvlayout.FrameLayout, *,
-                         overlay: Path, bars=None, tc_start: str = "00:00:00:00") -> bytes:
+                         overlay: Path, tc_start: str = "00:00:00:00") -> bytes:
     """One project whose picture matches ``frame`` and whose sync matches ``plan``."""
     if plan.duration_frames <= 0:
         raise ms.ToolError("Nothing to preview: the timeline has no frames.")
@@ -299,21 +299,6 @@ def build_preview_fcpxml(plan: ms.Plan, name: str, frame: mvlayout.FrameLayout, 
         ET.SubElement(res, "asset", **attrs)
         return aid
 
-    bars_ref = None
-    bars_fmt = seq_fmt
-    if bars is not None and bars.mode == "generator":
-        from bars import COLOR_BARS_UID
-        bars_ref = ids()
-        ET.SubElement(res, "effect", id=bars_ref, name="Color Bars", uid=COLOR_BARS_UID)
-    elif bars is not None and bars.path:
-        bars_fmt = ids()
-        ET.SubElement(res, "format", id=bars_fmt, name=f"FFVideoFormat{plan.height}p{ms._rate_name(plan.fps)}",
-                      frameDuration=ms.fmt_time(fd), width=str(plan.width), height=str(plan.height))
-        bars_ref = ids()
-        ET.SubElement(res, "asset", id=bars_ref, name="SMPTE Color Bars", src=Path(bars.path).resolve().as_uri(),
-                      start="0s", duration=ms.fmt_time(bars.frames * fd), hasVideo="1", hasAudio="1",
-                      audioSources="1", audioChannels="2", audioRate="48k", format=bars_fmt)
-
     overlay_id = ids()
     ET.SubElement(res, "asset", id=overlay_id, name="Multicam Preview Overlay", src=Path(overlay).resolve().as_uri(),
                   start="0s", duration=ms.fmt_time(total * fd), hasVideo="1", format=seq_fmt)
@@ -334,21 +319,15 @@ def build_preview_fcpxml(plan: ms.Plan, name: str, frame: mvlayout.FrameLayout, 
     )
     spine = ET.SubElement(seq, "spine")
 
-    from bars import lane_spans, tile_gap
     pieces = []
-    prim = lane_spans([c for c in ref.clips if c.status == "placed"], total)
+    prim = ms.lane_spans([c for c in ref.clips if c.status == "placed"], total)
     if not prim:
-        prim = [type("S", (), {"start": 0, "dur": total, "clip": None})()]
+        prim = [ms.Span(0, total, None)]
     for span in prim:
         if span.clip is not None:
             el = _media_el(spine, span.clip, add_asset(span.clip), clip_format(span.clip), plan, span.start * fd, None,
                            frame, frame.tiles[ref_slot], mute=False)
             pieces.append((span.start, span.dur, el, ms._asset_start(span.clip)))
-        elif bars is not None and bars_ref is not None:
-            chunks = [(span.start, span.dur)] if bars.mode == "generator" else tile_gap(span.start, span.dur, bars.frames)
-            for off, dur in chunks:
-                el = _bars_el(spine, plan, bars_fmt, bars_ref, off * fd, dur * fd, None, frame, frame.tiles[ref_slot], bars)
-                pieces.append((off, dur, el, Fraction(0)))
         else:
             el = ET.SubElement(spine, "gap", name="Gap", offset=ms.fmt_time(span.start * fd), start="0s",
                                duration=ms.fmt_time(span.dur * fd))
@@ -364,22 +343,14 @@ def build_preview_fcpxml(plan: ms.Plan, name: str, frame: mvlayout.FrameLayout, 
             continue
         lane = slot + 1 if slot < ref_slot else slot
         rect = frame.tiles[slot]
-        for span in lane_spans([c for c in angle.clips if c.status == "placed"], total):
-            chunks = [(span.start, span.dur, span.clip)]
+        for span in ms.lane_spans([c for c in angle.clips if c.status == "placed"], total):
             if span.clip is None:
-                if bars is None or bars_ref is None:
-                    continue
-                chunks = [(off, dur, None) for off, dur in (
-                    [(span.start, span.dur)] if bars.mode == "generator" else tile_gap(span.start, span.dur, bars.frames)
-                )]
-            for off, dur, clip in chunks:
-                parent = max(0, bisect.bisect_right(starts, off) - 1)
-                parent_start, _parent_dur, parent_el, parent_media = pieces[parent]
-                child_off = parent_media + (off - parent_start) * fd
-                if clip is not None:
-                    _media_el(parent_el, clip, add_asset(clip), clip_format(clip), plan, child_off, lane, frame, rect, mute=True)
-                else:
-                    _bars_el(parent_el, plan, bars_fmt, bars_ref, child_off, dur * fd, lane, frame, rect, bars)
+                continue
+            parent = max(0, bisect.bisect_right(starts, span.start) - 1)
+            parent_start, _parent_dur, parent_el, parent_media = pieces[parent]
+            child_off = parent_media + (span.start - parent_start) * fd
+            _media_el(parent_el, span.clip, add_asset(span.clip), clip_format(span.clip), plan, child_off, lane,
+                      frame, rect, mute=True)
     for parent_start, parent_dur, parent_el, parent_media in pieces:
         child_off = parent_media
         _overlay_el(parent_el, overlay_id, plan, child_off, parent_dur * fd, top_lane)
@@ -399,26 +370,6 @@ def _media_el(parent, clip, ref, seq_fmt, plan, offset, lane, frame, rect, mute:
     _transform(el, rect, frame, clip.width or plan.width, clip.height or plan.height)
     if mute:
         ET.SubElement(el, "adjust-volume", amount="-96dB")
-    return el
-
-
-def _bars_el(parent, plan, seq_fmt, ref, offset, duration, lane, frame, rect, bars):
-    w = plan.width or frame.tile_w
-    h = plan.height or frame.tile_h
-    if bars.mode == "generator":
-        attrs = dict(ref=ref, name="SMPTE Color Bars", offset=ms.fmt_time(offset), start="0s", duration=ms.fmt_time(duration))
-        if lane:
-            attrs["lane"] = str(lane)
-        el = ET.SubElement(parent, "video", **attrs)
-        _transform(el, rect, frame, w, h)
-        return el
-    attrs = dict(ref=ref, name="SMPTE Color Bars", offset=ms.fmt_time(offset), start="0s",
-                 duration=ms.fmt_time(duration), format=seq_fmt, tcFormat=ms._tcf(plan), srcEnable="video")
-    if lane:
-        attrs["lane"] = str(lane)
-    el = ET.SubElement(parent, "asset-clip", **attrs)
-    _transform(el, rect, frame, w, h)
-    ET.SubElement(el, "adjust-volume", amount="-96dB")
     return el
 
 
@@ -464,7 +415,7 @@ def _title_el(parent, ref, style_id, plan, frame, tc_start, offset, duration, la
     return el
 
 
-def write_preview(plan: ms.Plan, output: Path, *, bars=None, layout: Optional[mvlayout.LayoutSpec] = None,
+def write_preview(plan: ms.Plan, output: Path, *, layout: Optional[mvlayout.LayoutSpec] = None,
                   tc_start: str = "00:00:00:00") -> Tuple[List[Path], str]:
     """Write the preview FCPXML and its overlay. Returns the files and the Fusion guide."""
     import multiview
@@ -476,7 +427,7 @@ def write_preview(plan: ms.Plan, output: Path, *, bars=None, layout: Optional[mv
     font, _note = multiview.resolve_font(spec.font_family)
     render_overlay(frame, png, font)
     output.write_bytes(build_preview_fcpxml(plan, output.stem.replace("_multicam_preview", "") or output.stem,
-                                            frame, overlay=png, bars=bars, tc_start=tc_start))
+                                            frame, overlay=png, tc_start=tc_start))
     label = next((item for item in frame.labels if item.kind == "timecode"), None)
     sample = f"{label.text if label else ''}{tc_start or '00:00:00:00'}"
     if font is not None and label is not None:

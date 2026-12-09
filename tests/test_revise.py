@@ -65,7 +65,7 @@ class Revise(unittest.TestCase):
             (root / "05 GH2 Center" / "b.mp4").write_bytes(b"x")
             plan = _plan(root)
             out = tmp / "gig.fcpxml"
-            result = ms.publish_plan(plan, output=out, fill_bars=False, experimental=False)
+            result = ms.publish_plan(plan, output=out, experimental=False)
             self.assertTrue((tmp / "gig.mcsync.json").is_file())
             text = out.read_text(encoding="utf-8")
             self.assertIn("com.multicam-folder-sync.sha256", text)
@@ -75,8 +75,7 @@ class Revise(unittest.TestCase):
             self.assertEqual(notes, [])
             self.assertAlmostEqual(next(c.psr for c in loaded.clips if c.path.name == "b.mp4"), 9.5)
             self.assertEqual(loaded.opts.ref, 1)
-            again = ms.publish_plan(loaded, output=tmp / "gig_rev2.fcpxml", name="gig_rev2",
-                                    fill_bars=False, experimental=False)
+            again = ms.publish_plan(loaded, output=tmp / "gig_rev2.fcpxml", name="gig_rev2", experimental=False)
             self.assertEqual(_sig(out.read_bytes()), _sig((tmp / "gig_rev2.fcpxml").read_bytes()))
             self.assertFalse((tmp / "gig_multicam_experimental.fcpxml").exists())
             # Legacy: no sidecar, so PSR is gone and the status is "loaded".
@@ -113,7 +112,7 @@ class Revise(unittest.TestCase):
             plan.angles[1].clips[0].path = root / "2 Right" / "b.mp4"
             plan.opts.reverse_lanes = True
             out = tmp / "gig.fcpxml"
-            ms.publish_plan(plan, output=out, fill_bars=False, experimental=False)
+            ms.publish_plan(plan, output=out, experimental=False)
             script = str(HERE.parent / "multicam_sync.py")
             rev = subprocess.run([sys.executable, script, "--revise", str(out), "--dtd", str(DTD)],
                                  capture_output=True, text=True)
@@ -143,4 +142,5 @@ class Revise(unittest.TestCase):
         self.assertFalse(plain.multicam_clip)
         self.assertFalse(plain.experimental_multicam)
         self.assertFalse(plain.preview_timeline)
-        self.assertTrue(plain.fill_bars)
+        self.assertFalse(plain.fill_bars)
+        self.assertIsNone(plain.bars_mode)

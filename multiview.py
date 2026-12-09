@@ -49,7 +49,7 @@ class MultiviewOptions:
     timecode: bool = False
     tc_start: str = "00:00:00:00"      # timecode of the reference angle's first frame
     tc_prefix: str = ""                # drawn only when non-empty; the preset's prefix is empty
-    gaps: str = "black"                # black (NO INPUT) or bars (SMPTE in empty tiles)
+    gaps: str = "black"                # kept so older callers still construct options; empty tiles are always black
     tc_vpos: str = ""
     tc_hpos: str = ""
     output: Optional[Path] = None
@@ -524,16 +524,12 @@ def build_multiview_graph(plan: ms.Plan, opt: MultiviewOptions, font: Optional[P
         for seg_i, (start, dur, clip, skip) in enumerate(_segments(angle.clips, total)):
             pad = f"s{slot}_{seg_i}"
             if clip is None:
-                if opt.gaps == "bars":
-                    base = (f"smptehdbars=size={tile_w}x{tile_h}:rate={fps_s}:d={_sec(dur, fps)},"
-                            f"format=yuv420p,setsar=1")
-                else:
-                    base = f"color=c=black:s={tile_w}x{tile_h}:r={fps_s}:d={_sec(dur, fps)},format=yuv420p,setsar=1"
-                    if font is not None:
-                        base += "," + _drawtext(
-                            font, "NO INPUT", fontsize=str(gap_px), fontcolor="white",
-                            x="(w-text_w)/2", y="(h-text_h)/2",
-                        )
+                base = f"color=c=black:s={tile_w}x{tile_h}:r={fps_s}:d={_sec(dur, fps)},format=yuv420p,setsar=1"
+                if font is not None:
+                    base += "," + _drawtext(
+                        font, "NO INPUT", fontsize=str(gap_px), fontcolor="white",
+                        x="(w-text_w)/2", y="(h-text_h)/2",
+                    )
                 chains.append(f"{base}[{pad}]")
             else:
                 idx = input_of(clip)

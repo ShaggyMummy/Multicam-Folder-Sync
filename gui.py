@@ -186,7 +186,7 @@ class SyncWorker(QThread):
     failed = Signal(str)
     cancelled = Signal()
 
-    def __init__(self, root, opts, output, dry_run, experimental, debug, multiview, fill_bars=True, bars_mode="clip",
+    def __init__(self, root, opts, output, dry_run, experimental, debug, multiview,
                  preview_timeline=False, plan=None, preview_layout=None, tc_start="00:00:00:00"):
         super().__init__()
         self.root = root
@@ -196,8 +196,6 @@ class SyncWorker(QThread):
         self.experimental = experimental
         self.debug = debug
         self.multiview = multiview
-        self.fill_bars = fill_bars
-        self.bars_mode = bars_mode
         self.preview_timeline = preview_timeline
         self.plan = plan
         self.preview_layout = preview_layout
@@ -214,8 +212,7 @@ class SyncWorker(QThread):
 
             common = dict(
                 output=self.output, dry_run=self.dry_run, experimental=self.experimental,
-                debug_probes=self.debug, multiview=self.multiview, fill_bars=self.fill_bars,
-                bars_mode=self.bars_mode, preview_timeline=self.preview_timeline,
+                debug_probes=self.debug, multiview=self.multiview, preview_timeline=self.preview_timeline,
                 preview_layout=self.preview_layout, tc_start=self.tc_start,
                 progress=progress, cancel=self._cancel,
             )
@@ -507,24 +504,11 @@ class MainWindow(QMainWindow):
         ov_row.addWidget(ov_btn)
         form.addRow("Overrides", ov_row)
 
-        self.fill_bars = QCheckBox("Fill empty stretches with SMPTE bars")
-        self.fill_bars.setChecked(True)
-        self.fill_bars.setToolTip("Before, between, and after each angle's clips, up to the end of the timeline. "
-                                  "The converted multicam then shows bars instead of an empty angle.")
-        self.bars_mode = QComboBox()
-        self.bars_mode.addItem("ProRes clip", "clip")
-        self.bars_mode.addItem("FCP generator (experimental)", "generator")
-        form.addRow(self.fill_bars)
-        form.addRow("Bars", self.bars_mode)
         self.multiview = QCheckBox("Render multiview after sync")
         self.preview = QCheckBox("Preview size (half resolution)")
-        self.mv_bars = QCheckBox("Empty tiles: SMPTE bars")
-        self.mv_bars.setToolTip("Off: a black tile labeled NO INPUT. On: SMPTE bars in that gap. "
-                                "This is only the multiview movie, not the Resolve timeline.")
         self.preview.toggled.connect(lambda _c: self._refresh_preview())
         form.addRow(self.multiview)
         form.addRow(self.preview)
-        form.addRow(self.mv_bars)
         hint = QLabel("Header, date, and timecode are on the Multiview tab. Every label is editable.")
         hint.setWordWrap(True)
         form.addRow(hint)
@@ -744,13 +728,8 @@ class MainWindow(QMainWindow):
         self.debug.setChecked(bool(s.get("debug", False)))
         self.cache.setChecked(bool(s.get("cache", True)))
         self.overrides.setText(s.get("overrides", ""))
-        self.fill_bars.setChecked(bool(s.get("fill_bars", True)))
-        mode = s.get("bars_mode", "clip")
-        idx = self.bars_mode.findData(mode)
-        self.bars_mode.setCurrentIndex(idx if idx >= 0 else 0)
         self.multiview.setChecked(bool(s.get("multiview", False)))
         self.preview.setChecked(bool(s.get("preview", False)))
-        self.mv_bars.setChecked(bool(s.get("mv_bars", False)))
         if isinstance(s.get("layout"), dict):
             self.layout_spec = mvlayout.spec_from_dict(s["layout"])
         elif s.get("overlay_text"):
@@ -779,11 +758,8 @@ class MainWindow(QMainWindow):
             "debug": self.debug.isChecked(),
             "cache": self.cache.isChecked(),
             "overrides": self.overrides.text().strip(),
-            "fill_bars": self.fill_bars.isChecked(),
-            "bars_mode": self.bars_mode.currentData() or "clip",
             "multiview": self.multiview.isChecked(),
             "preview": self.preview.isChecked(),
-            "mv_bars": self.mv_bars.isChecked(),
             "tc_start": self.tc_start.text().strip() or "00:00:00:00",
             "layout": mvlayout.spec_to_dict(self._current_spec()),
         }
@@ -1154,7 +1130,7 @@ class MainWindow(QMainWindow):
             preview=self.preview.isChecked(),
             tc_start=self.tc_start.text().strip() or "00:00:00:00",
             layout=self._current_spec(),
-            gaps="bars" if self.mv_bars.isChecked() else "black",
+            gaps="black",
         )
 
     def _start(self, dry: bool) -> None:
@@ -1187,7 +1163,6 @@ class MainWindow(QMainWindow):
         self.worker = SyncWorker(
             Path(folder_text), opts, output, dry, self.experimental.isChecked(),
             self.debug.isChecked(), self._multiview_options(dry),
-            fill_bars=self.fill_bars.isChecked(), bars_mode=self.bars_mode.currentData() or "clip",
             preview_timeline=self.preview_timeline.isChecked(),
             preview_layout=self._current_spec() if self.preview_timeline.isChecked() else None,
             tc_start=self.tc_start.text().strip() or "00:00:00:00",
@@ -1226,7 +1201,6 @@ class MainWindow(QMainWindow):
         self.worker = SyncWorker(
             plan.root, plan.opts, output, dry, self.experimental.isChecked(),
             self.debug.isChecked(), self._multiview_options(dry),
-            fill_bars=self.fill_bars.isChecked(), bars_mode=self.bars_mode.currentData() or "clip",
             preview_timeline=self.preview_timeline.isChecked(), plan=plan,
             preview_layout=self._current_spec(),
             tc_start=self.tc_start.text().strip() or "00:00:00:00",
@@ -1268,11 +1242,6 @@ class MainWindow(QMainWindow):
         ref = plan.opts.ref if any(a.number == plan.opts.ref for a in plan.angles) else plan.angles[0].number
         self._select_ref(ref)
         self.reverse.setChecked(bool(plan.opts.reverse_lanes))
-        self.fill_bars.setChecked(bool(getattr(plan, "fill_bars", False)))
-        mode = getattr(plan, "bars_mode", None) or "clip"
-        idx = self.bars_mode.findData(mode)
-        if idx >= 0:
-            self.bars_mode.setCurrentIndex(idx)
         self.experimental.setChecked(bool(getattr(plan, "multicam_clip", False)))
         self.preview_timeline.setChecked(bool(getattr(plan, "preview_timeline", False)))
         self.output_touched = True

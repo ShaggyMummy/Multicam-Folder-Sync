@@ -113,7 +113,7 @@ class PreviewFile(unittest.TestCase):
                 ms.Options(ref=1), fps, 320, 180, False, "single", [], duration_frames=36,
             )
             out = tmp / "gig_multicam_preview.fcpxml"
-            files, guide = preview.write_preview(plan, out, bars=None, tc_start="00:00:00:00")
+            files, guide = preview.write_preview(plan, out, tc_start="00:00:00:00")
             png = out.with_suffix(".png")
             self.assertIn(png, files)
             probe = subprocess.run(

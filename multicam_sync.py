@@ -31,14 +31,14 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 try:
     import numpy as np
 except ImportError:  # pragma: no cover
     sys.exit("ERROR: numpy is required.  Install it with:  python3 -m pip install numpy")
 
-__version__ = "0.6.0"
+__version__ = "0.6.1"
 
 VIDEO_EXTS = {".mp4", ".mov", ".m4v", ".mts", ".m2ts", ".mxf", ".mkv", ".avi", ".mpg", ".mpeg", ".mpeg4", ".ts"}
 MAX_RESOLVE_ANGLES = 16
@@ -1502,11 +1502,11 @@ def finalize(plan: Plan) -> Plan:
     plan.duration_frames = max(c.offset_frames + c.dur_frames for c in placed)
     for k, a in enumerate(plan.angles, start=1):
         if not any(c.status == "placed" for c in a.clips):
-            later = k < len(plan.angles)
             plan.warnings.append(
-                f"angle {k} (folder {a.number}, {a.name!r}) has NO clips in the timeline" + (
-                    "; its track will be empty, so Resolve may renumber the later angles when converting to a "
-                    "multicam. Fix its clips with the overrides file first." if later else "."))
+                f"angle {k} (folder {a.number}, {a.name!r}) has NO clips in the timeline. "
+                f"A 1-frame invisible clip holds that lane so folder {a.number} stays angle {k} "
+                "after Convert to Multicam. It should not show a picture. "
+                "The direct multicam file keeps the angle as an empty gap.")
     return plan
 
 
@@ -1561,6 +1561,42 @@ def _asset_start(c: Clip) -> Fraction:
     return Fraction(c.tc_frames) / c.fps if c.tc_frames is not None else Fraction(0)
 
 
+@dataclass
+class Span:
+    """One contiguous piece of a lane. ``clip`` is None for a gap between real clips."""
+    start: int
+    dur: int
+    clip: Optional[Clip]
+
+
+def lane_spans(clips: Sequence[Clip], total: int) -> List[Span]:
+    """Placed clips plus the gaps before, between, and after them. Together they cover [0, total)."""
+    if total < 0:
+        raise ToolError("timeline length is negative")
+    placed = sorted(
+        (c for c in clips if getattr(c, "status", "") == "placed" and c.offset_frames is not None and (c.dur_frames or 0) > 0),
+        key=lambda c: (int(c.offset_frames), c.path.name),
+    )
+    spans: List[Span] = []
+    cur = 0
+    for c in placed:
+        start = max(int(c.offset_frames), cur)
+        end = int(c.offset_frames) + int(c.dur_frames)
+        if start > cur:
+            spans.append(Span(cur, start - cur, None))
+        if end > start:
+            spans.append(Span(start, end - start, c))
+            cur = end
+    if cur < total:
+        spans.append(Span(cur, total - cur, None))
+    elif cur > total and spans:
+        over = cur - total
+        last = spans[-1]
+        if last.clip is not None and last.dur > over:
+            spans[-1] = Span(last.start, last.dur - over, last.clip)
+    return [s for s in spans if s.dur > 0]
+
+
 def _lane_items(clips: List[Clip], total: int) -> List[Tuple[int, int, Optional[Clip]]]:
     """Contiguous (offset_frames, dur_frames, clip-or-None-for-gap) covering [0, total)."""
     items, cur = [], 0
@@ -1604,63 +1640,69 @@ def library_location(folder: Path) -> str:
     return uri if uri.endswith("/") else uri + "/"
 
 
-def _bars_pieces(span_start: int, span_dur: int, bars) -> List[Tuple[int, int]]:
-    """One piece per gap in generator mode; clip mode repeats the cached movie."""
-    if bars is None:
-        return []
-    if bars.mode == "generator":
-        return [(span_start, span_dur)]
-    from bars import tile_gap
-    return tile_gap(span_start, span_dur, bars.frames)
+def transparent_png() -> bytes:
+    """A 1×1 fully transparent PNG. One frame of it holds an empty lane without a visible picture."""
+    import struct
+    import zlib
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0)
+    raw = zlib.compress(b"\x00\x00\x00\x00\x00")
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", raw) + chunk(b"IEND", b"")
 
 
-def _add_bars_resource(res: ET.Element, ids: _Ids, plan: Plan, seq_fmt: str, bars) -> str:
-    """The one bars asset, or the experimental Color Bars effect. Returns its id."""
-    if bars.mode == "generator":
-        from bars import COLOR_BARS_UID
-        eid = ids()
-        ET.SubElement(res, "effect", id=eid, name="Color Bars", uid=COLOR_BARS_UID)
-        return eid
+def empty_lane_png(directory: Path) -> Path:
+    """Write the shared 1×1 placeholder next to a timeline, reusing it when it is already there."""
+    path = Path(directory) / "empty-lane.png"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file():
+        path.write_bytes(transparent_png())
+    return path
+
+
+def _angle_empty(angle: Angle) -> bool:
+    return not any(c.status == "placed" and c.offset_frames is not None and (c.dur_frames or 0) > 0 for c in angle.clips)
+
+
+def _add_placeholder(res: ET.Element, ids: _Ids, plan: Plan, path: Path) -> str:
+    fid = ids()
+    ET.SubElement(res, "format", id=fid, name="FFVideoFormat1x1", frameDuration=fmt_time(1 / plan.fps),
+                  width="1", height="1")
     aid = ids()
-    fd = 1 / plan.fps
-    ET.SubElement(res, "asset", id=aid, name="SMPTE Color Bars", src=Path(bars.path).resolve().as_uri(),
-                  start="0s", duration=fmt_time(bars.frames * fd), hasVideo="1", hasAudio="1",
-                  audioSources="1", audioChannels="2", audioRate="48k", format=seq_fmt)
+    ET.SubElement(res, "asset", id=aid, name="empty lane", src=Path(path).resolve().as_uri(), start="0s",
+                  duration=fmt_time(1 / plan.fps), hasVideo="1", format=fid)
     return aid
 
 
-def _filler_el(parent, plan: Plan, seq_fmt: str, ref: str, name: str, offset: Fraction, duration: Fraction,
-               lane: Optional[int], bars):
-    """One bars stretch. ``offset`` and ``duration`` are already timeline seconds.
+def _placeholder_el(parent, ref: str, seq_fmt: str, plan: Plan, offset: Fraction, lane: Optional[int], name: str):
+    """One invisible frame. ``adjust-blend`` amount 0 keeps it from showing a picture; the lane still exists.
 
-    The media in-point is 0. Spine items pass a timeline offset; a connected item passes
-    the same offset expressed in its parent's time, which the caller has already computed.
+    A ``<gap>`` cannot carry a lane in FCPXML 1.8, so a connected empty angle needs a real clip element.
     """
-    if bars.mode == "generator":
-        attrs = dict(ref=ref, name=name, offset=fmt_time(offset), start="0s", duration=fmt_time(duration))
-        if lane:
-            attrs["lane"] = str(lane)
-        return ET.SubElement(parent, "video", **attrs)
-    attrs = dict(ref=ref, name=name, offset=fmt_time(offset), start="0s", duration=fmt_time(duration),
+    attrs = dict(ref=ref, name=name, offset=fmt_time(offset), start="0s", duration=fmt_time(1 / plan.fps),
                  format=seq_fmt, tcFormat=_tcf(plan))
     if lane:
         attrs["lane"] = str(lane)
-    return ET.SubElement(parent, "asset-clip", **attrs)
+    el = ET.SubElement(parent, "asset-clip", **attrs)
+    ET.SubElement(el, "adjust-blend", amount="0")
+    return el
 
 
-def build_fcpxml(plan: Plan, name: str, bars=None) -> bytes:
+def build_fcpxml(plan: Plan, name: str, placeholder: Optional[Path] = None) -> bytes:
     """Stacked-lanes timeline: angle 1 on the primary storyline (V1), angle 2 on lane 1 (V2), and so on.
-    --reverse-lanes puts angle 1 on the top lane instead.  Gaps keep each lane contiguous.
+    --reverse-lanes puts angle 1 on the top lane instead. Spine holes are gaps, not pictures.
 
-    The event sits in <library location="file:///.../">. Resolve 18.6 needs that wrapper.
-    When ``bars`` is set, each gap (before, between, and after the real clips) is SMPTE bars
-    on that same lane, so an empty stretch does not drop the angle number."""
+    An angle with no clips gets a 1-frame invisible clip when ``placeholder`` is a PNG path.
+    FCPXML 1.8 gives ``<gap>`` no lane attribute, so a connected gap cannot hold the track.
+    The event sits in <library location="file:///.../">. Resolve 18.6 needs that wrapper."""
     fd = 1 / plan.fps
     total = plan.duration_frames
     ids = _Ids()
     root = ET.Element("fcpxml", version=FCPXML_VERSION)
     res, seq_fmt, assets = _resources(plan, root, ids)
-    bars_ref = _add_bars_resource(res, ids, plan, seq_fmt, bars) if bars is not None else None
+    ph_ref = _add_placeholder(res, ids, plan, placeholder) if placeholder is not None else None
     lib = ET.SubElement(root, "library", location=library_location(plan.root))
     ev = ET.SubElement(lib, "event", name=name)
     proj = ET.SubElement(ev, "project", name=f"{name} (synced angles)")
@@ -1671,60 +1713,50 @@ def build_fcpxml(plan: Plan, name: str, bars=None) -> bytes:
     lane_of = {a.number: (n - 1 - k if plan.opts.reverse_lanes else k) for k, a in enumerate(plan.angles)}
     spine_angle = next(a for a in plan.angles if lane_of[a.number] == 0)
     # primary storyline: angle on lane 0; every other lane is connected to the spine item under it.
-    # With bars, a gap is one or more bars clips instead of a <gap>, still on this same lane.
-    from bars import lane_spans
     prim = lane_spans([c for c in spine_angle.clips if c.status == "placed"], total)
     prim_starts, prim_pstart, spine_els, prim_pieces = [], [], [], []
-    spine_index = next(i for i, a in enumerate(plan.angles) if a is spine_angle)
-    spine_label = bars_name(spine_index + 1, spine_angle.name) if bars is not None else ""
-    for span in prim:
-        if span.clip is not None:
-            el = _clip_el(spine, span.clip, assets, seq_fmt, plan, span.start * fd, None)
-            prim_starts.append(span.start)
-            prim_pstart.append(_asset_start(span.clip))
-            spine_els.append(el)
-            prim_pieces.append((span.start, span.dur))
-        elif bars is not None:
-            for off, dur in _bars_pieces(span.start, span.dur, bars):
-                el = _filler_el(spine, plan, seq_fmt, bars_ref, spine_label, off * fd, dur * fd, None, bars)
-                prim_starts.append(off)
-                prim_pstart.append(Fraction(0))
-                spine_els.append(el)
-                prim_pieces.append((off, dur))
-        else:
-            el = ET.SubElement(spine, "gap", name="Gap", offset=fmt_time(span.start * fd), start="0s",
-                               duration=fmt_time(span.dur * fd))
-            prim_starts.append(span.start)
-            prim_pstart.append(Fraction(0))
-            spine_els.append(el)
-            prim_pieces.append((span.start, span.dur))
-    for k, a in enumerate(plan.angles):
+
+    def _remember(start, dur, el, media_start):
+        prim_starts.append(start)
+        prim_pstart.append(media_start)
+        spine_els.append(el)
+        prim_pieces.append((start, dur))
+
+    if _angle_empty(spine_angle) and ph_ref is not None and total > 0:
+        _remember(0, 1, _placeholder_el(spine, ph_ref, seq_fmt, plan, Fraction(0), None, spine_angle.name), Fraction(0))
+        if total > 1:
+            gap = ET.SubElement(spine, "gap", name="Gap", offset=fmt_time(fd), start="0s",
+                                duration=fmt_time((total - 1) * fd))
+            _remember(1, total - 1, gap, Fraction(0))
+    else:
+        for span in prim:
+            if span.clip is not None:
+                el = _clip_el(spine, span.clip, assets, seq_fmt, plan, span.start * fd, None)
+                _remember(span.start, span.dur, el, _asset_start(span.clip))
+            else:
+                el = ET.SubElement(spine, "gap", name="Gap", offset=fmt_time(span.start * fd), start="0s",
+                                   duration=fmt_time(span.dur * fd))
+                _remember(span.start, span.dur, el, Fraction(0))
+    for a in plan.angles:
         lane = lane_of[a.number]
         if lane == 0:
             continue
-        label = bars_name(k + 1, a.name) if bars is not None else ""
+        if _angle_empty(a):
+            if ph_ref is not None and spine_els:
+                child_off = prim_pstart[0] + (0 - prim_pieces[0][0]) * fd
+                _placeholder_el(spine_els[0], ph_ref, seq_fmt, plan, child_off, lane, a.name)
+            continue
         for span in lane_spans([c for c in a.clips if c.status == "placed"], total):
-            pieces = [(span.start, span.dur, span.clip)] if span.clip is not None or bars is None else [
-                (off, dur, None) for off, dur in _bars_pieces(span.start, span.dur, bars)]
-            if span.clip is None and bars is None:
+            if span.clip is None:
                 continue
-            for off, dur, clip in pieces:
-                parent = bisect.bisect_right(prim_starts, off) - 1
-                if parent < 0:
-                    parent = 0
-                # a connected clip's offset is in the parent's own time: parent start + distance into the parent
-                child_off = prim_pstart[parent] + (off - prim_pieces[parent][0]) * fd
-                if clip is not None:
-                    _clip_el(spine_els[parent], clip, assets, seq_fmt, plan, child_off, lane)
-                else:
-                    _filler_el(spine_els[parent], plan, seq_fmt, bars_ref, label, child_off, dur * fd, lane, bars)
+            parent = bisect.bisect_right(prim_starts, span.start) - 1
+            if parent < 0:
+                parent = 0
+            # a connected clip's offset is in the parent's own time: parent start + distance into the parent
+            child_off = prim_pstart[parent] + (span.start - prim_pieces[parent][0]) * fd
+            _clip_el(spine_els[parent], span.clip, assets, seq_fmt, plan, child_off, lane)
     _attach_sync_metadata(seq, plan)
     return _finish(root)
-
-
-def bars_name(index: int, folder_name: str) -> str:
-    from bars import bars_clip_name
-    return bars_clip_name(index, folder_name)
 
 
 def _attach_sync_metadata(seq: ET.Element, plan: Plan) -> None:
@@ -1741,34 +1773,33 @@ def _attach_sync_metadata(seq: ET.Element, plan: Plan) -> None:
         ET.SubElement(meta, "md", key=key, value=str(value), type="string")
 
 
-def build_multicam_fcpxml(plan: Plan, name: str, bars=None) -> bytes:
+def build_multicam_fcpxml(plan: Plan, name: str) -> bytes:
     """A real multicam (one mc-angle per folder) plus a one-clip project that uses angle 1.
 
     Joshua confirmed this imports in Resolve 18.6 Studio on macOS Monterey. The stacked
     timeline is still the main file. The extra file keeps the name ``*_multicam_experimental.fcpxml``.
+    An angle with no clips is still an mc-angle, filled with a gap so the angle number stays.
     """
     fd = 1 / plan.fps
     total = plan.duration_frames
     ids = _Ids()
     root = ET.Element("fcpxml", version=FCPXML_VERSION)
     res, seq_fmt, assets = _resources(plan, root, ids)
-    bars_ref = _add_bars_resource(res, ids, plan, seq_fmt, bars) if bars is not None else None
     lib = ET.SubElement(root, "library", location=library_location(plan.root))
     mc_id = ids()
     media = ET.SubElement(res, "media", id=mc_id, name=f"{name} Multicam")
     mc = ET.SubElement(media, "multicam", format=seq_fmt, tcStart="0s", tcFormat=_tcf(plan))
     ang_id = {}
-    from bars import lane_spans
     for k, a in enumerate(plan.angles, start=1):
         ang_id[a.number] = f"angle{k}"
         el = ET.SubElement(mc, "mc-angle", name=a.name, angleID=ang_id[a.number])
-        label = bars_name(k, a.name) if bars is not None else ""
-        for span in lane_spans([x for x in a.clips if x.status == "placed"], total):
+        spans = lane_spans([x for x in a.clips if x.status == "placed"], total)
+        if not spans:
+            ET.SubElement(el, "gap", name="Gap", offset="0s", start="0s", duration=fmt_time(max(total, 1) * fd))
+            continue
+        for span in spans:
             if span.clip is not None:
                 _clip_el(el, span.clip, assets, seq_fmt, plan, span.start * fd, None)
-            elif bars is not None:
-                for off, dur in _bars_pieces(span.start, span.dur, bars):
-                    _filler_el(el, plan, seq_fmt, bars_ref, label, off * fd, dur * fd, None, bars)
             else:
                 ET.SubElement(el, "gap", name="Gap", offset=fmt_time(span.start * fd), start="0s",
                               duration=fmt_time(span.dur * fd))
@@ -2038,29 +2069,25 @@ def _release_audio(plan: Plan) -> None:
         c.audio = None
 
 
-def _bars_for_plan(plan: Plan, out: Path, mode: str):
-    """Build the BarsFill for this timeline, creating the ProRes master in clip mode."""
-    from bars import BarsFill, ensure_bars_media
-    if mode == "generator":
-        return BarsFill(mode="generator", frames=max(1, plan.duration_frames)), None
-    path, frames = ensure_bars_media(out.parent / "_multicam_sync", plan.width, plan.height, plan.fps)
-    return BarsFill(mode="clip", path=path, frames=frames), path
-
-
-def _rewrite_empty_angle_warnings(plan: Plan) -> None:
-    """Bars occupy an otherwise empty lane, so Resolve is not asked to drop that angle."""
+def _refresh_empty_warnings(plan: Plan) -> None:
+    """Replace any old bars wording with the current empty-angle note. Safe to call twice."""
     plan.warnings = [
-        (w.split(";")[0] + "; SMPTE bars fill that lane, so the angle number stays put.")
-        if "NO clips in the timeline" in w else w
-        for w in plan.warnings
+        w for w in plan.warnings
+        if "NO clips in the timeline" not in w and "SMPTE bars fill that lane" not in w
     ]
+    for k, a in enumerate(plan.angles, start=1):
+        if _angle_empty(a):
+            plan.warnings.append(
+                f"angle {k} (folder {a.number}, {a.name!r}) has NO clips in the timeline. "
+                f"A 1-frame invisible clip holds that lane so folder {a.number} stays angle {k} "
+                "after Convert to Multicam. It should not show a picture. "
+                "The direct multicam file keeps the angle as an empty gap.")
 
 
 def run_sync(root: Path, opts: Options, *, output: Optional[Path] = None, dry_run: bool = False,
              experimental: bool = False, dtd: Optional[Path] = None, debug_probes: bool = False,
-             multiview=None, fill_bars: bool = False, bars_mode: str = "clip",
-             preview_timeline: bool = False, preview_layout=None, tc_start: str = "00:00:00:00",
-             progress=log, cancel=None) -> RunResult:
+             multiview=None, preview_timeline: bool = False, preview_layout=None,
+             tc_start: str = "00:00:00:00", progress=log, cancel=None) -> RunResult:
     """Analyse, then write. The stacked FCPXML is always the main file."""
     root = Path(root)
     plan = analyze(root, opts, progress=progress, cancel=cancel)
@@ -2068,46 +2095,38 @@ def run_sync(root: Path, opts: Options, *, output: Optional[Path] = None, dry_ru
     out = output or Path(f"{root.resolve().name}.fcpxml")
     return publish_plan(
         plan, output=out, dry_run=dry_run, experimental=experimental, dtd=dtd, debug_probes=debug_probes,
-        multiview=multiview, fill_bars=fill_bars, bars_mode=bars_mode, preview_timeline=preview_timeline,
-        preview_layout=preview_layout, tc_start=tc_start, progress=progress, cancel=cancel,
+        multiview=multiview, preview_timeline=preview_timeline, preview_layout=preview_layout,
+        tc_start=tc_start, progress=progress, cancel=cancel,
     )
 
 
 def publish_plan(plan: Plan, *, output: Path, name: Optional[str] = None, dry_run: bool = False,
                  experimental: bool = False, dtd: Optional[Path] = None, debug_probes: bool = False,
-                 multiview=None, fill_bars: bool = False, bars_mode: str = "clip",
-                 preview_timeline: bool = False, preview_layout=None, tc_start: str = "00:00:00:00",
-                 progress=log, cancel=None) -> RunResult:
+                 multiview=None, preview_timeline: bool = False, preview_layout=None,
+                 tc_start: str = "00:00:00:00", progress=log, cancel=None) -> RunResult:
     """Write a plan that already exists. Used by a fresh sync and by --revise. Does not run audio sync."""
     from revise import stamp_plan, write_sidecar
     output = Path(output)
     name = name or output.stem
-    plan.fill_bars = bool(fill_bars)
-    plan.bars_mode = bars_mode or "clip"
     plan.multicam_clip = bool(experimental)
     plan.preview_timeline = bool(preview_timeline)
-    if fill_bars:
-        _rewrite_empty_angle_warnings(plan)
-    elif any("SMPTE bars fill that lane" in w for w in plan.warnings):
-        plan.warnings = [
-            (w.split(";")[0] + "; its track will be empty, so Resolve may renumber the later angles.")
-            if "SMPTE bars fill that lane" in w else w
-            for w in plan.warnings
-        ]
+    # Old sidecars may still say bars filled an empty lane. That filler is gone.
+    plan.fill_bars = False
+    plan.bars_mode = "clip"
+    _refresh_empty_warnings(plan)
     written: List[Path] = []
     fcpxml = report_txt = report_csv = probes_txt = mv_path = None
     guide = ""
+    placeholder = None
+    if not dry_run and any(_angle_empty(a) for a in plan.angles):
+        placeholder = empty_lane_png(output.parent)
     if not dry_run:
         output.parent.mkdir(parents=True, exist_ok=True)
+        if placeholder is not None:
+            written.append(placeholder)
         stamp_plan(plan, name)
         _emit_progress(progress, f"Writing {output.name}", 0.96)
-        bars = None
-        if fill_bars:
-            _emit_progress(progress, "Preparing SMPTE bars", 0.94)
-            bars, bars_path = _bars_for_plan(plan, output, bars_mode)
-            if bars_path is not None:
-                written.append(bars_path)
-        output.write_bytes(build_fcpxml(plan, name, bars=bars))
+        output.write_bytes(build_fcpxml(plan, name, placeholder=placeholder))
         written.append(output)
         fcpxml = output
         side = output.with_name(f"{name}.mcsync.json")
@@ -2115,14 +2134,14 @@ def publish_plan(plan: Plan, *, output: Path, name: Optional[str] = None, dry_ru
         written.append(side)
         if experimental:
             mc = output.with_name(f"{output.stem}_multicam_experimental.fcpxml")
-            mc.write_bytes(build_multicam_fcpxml(plan, name, bars=bars))
+            mc.write_bytes(build_multicam_fcpxml(plan, name))
             written.append(mc)
         if preview_timeline:
             from preview_timeline import write_preview
             _emit_progress(progress, "Writing Multicam-Preview timeline", 0.97)
             preview_path = output.with_name(f"{output.stem}_multicam_preview.fcpxml")
             preview_files, guide = write_preview(
-                plan, preview_path, bars=bars, layout=preview_layout, tc_start=tc_start,
+                plan, preview_path, layout=preview_layout, tc_start=tc_start,
             )
             written.extend(preview_files)
         if dtd:
@@ -2247,10 +2266,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="timecode shown on the first frame of the reference angle's first file (default 00:00:00:00)")
     ap.add_argument("--tc-vpos", choices=["top", "bottom"], default=None, help="move the timecode to the header or footer")
     ap.add_argument("--tc-hpos", choices=["left", "center", "right"], default=None, help="align the timecode")
-    ap.add_argument("--fill-bars", action=argparse.BooleanOptionalAction, default=True,
-                    help="fill empty stretches of every angle with SMPTE bars (default: on; --no-fill-bars to leave gaps)")
-    ap.add_argument("--bars-mode", choices=["clip", "generator"], default="clip",
-                    help="clip: a ProRes bars movie (default, reliable). generator: experimental FCP Color Bars effect")
+    ap.add_argument("--fill-bars", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--no-fill-bars", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--bars-mode", default=None, help=argparse.SUPPRESS)
     ap.add_argument("--version", action="version", version=__version__)
     return ap
 
@@ -2284,14 +2302,12 @@ def _explicit_flags(argv: List[str]) -> set:
     """Flags the user actually typed, so a revise does not apply argparse defaults."""
     found = set()
     for arg in argv:
-        if arg in ("--fill-bars", "--no-fill-bars"):
-            found.add("fill_bars")
+        if arg in ("--fill-bars", "--no-fill-bars") or arg == "--bars-mode" or arg.startswith("--bars-mode="):
+            found.add("bars")
         elif arg in ("--reverse-lanes", "--no-reverse-lanes"):
             found.add("reverse")
         elif arg == "--ref" or arg.startswith("--ref="):
             found.add("ref")
-        elif arg == "--bars-mode" or arg.startswith("--bars-mode="):
-            found.add("bars")
         elif arg in ("--multicam-clip", "--no-multicam-clip", "--experimental-multicam"):
             found.add("mc")
         elif arg in ("--preview-timeline", "--no-preview-timeline"):
@@ -2332,6 +2348,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         if not (5 <= args.probe_seconds <= 100):
             raise ToolError("--probe-seconds must be between 5 and 100")
         multicam = bool(args.multicam_clip or args.experimental_multicam)
+        if "bars" in explicit:
+            print("SMPTE filler was removed in 0.6.1; --fill-bars, --no-fill-bars, and --bars-mode are ignored.",
+                  file=sys.stderr)
         if args.revise:
             from revise import apply_overrides, load_timeline, next_revision_path
             plan, notes = load_timeline(args.revise, relink_root=args.root)
@@ -2343,8 +2362,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 plan.opts.ref = args.ref
             if "overrides" in explicit and args.overrides:
                 apply_overrides(plan, load_overrides(args.overrides))
-            fill = args.fill_bars if "fill_bars" in explicit else bool(getattr(plan, "fill_bars", True))
-            bars_mode = args.bars_mode if "bars" in explicit else (getattr(plan, "bars_mode", None) or "clip")
             if "mc" not in explicit:
                 multicam = bool(getattr(plan, "multicam_clip", False))
             preview = args.preview_timeline if "preview" in explicit else bool(getattr(plan, "preview_timeline", False))
@@ -2357,8 +2374,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             name = args.name or out.stem
             result = publish_plan(
                 plan, output=out, name=name, dry_run=args.dry_run, experimental=multicam, dtd=args.dtd,
-                debug_probes=args.debug_probes, multiview=_multiview_from_args(args), fill_bars=fill,
-                bars_mode=bars_mode, preview_timeline=preview,
+                debug_probes=args.debug_probes, multiview=_multiview_from_args(args), preview_timeline=preview,
                 preview_layout=_layout_spec_from_args(args) if preview else None,
                 tc_start=args.tc_start,
             )
@@ -2377,7 +2393,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                        reverse_lanes=args.reverse_lanes)
         result = run_sync(args.root, opts, output=args.output, dry_run=args.dry_run,
                           experimental=multicam, dtd=args.dtd, debug_probes=args.debug_probes,
-                          multiview=_multiview_from_args(args), fill_bars=args.fill_bars, bars_mode=args.bars_mode,
+                          multiview=_multiview_from_args(args),
                           preview_timeline=args.preview_timeline,
                           preview_layout=_layout_spec_from_args(args) if args.preview_timeline else None,
                           tc_start=args.tc_start)
